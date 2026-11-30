@@ -30,7 +30,9 @@ pub const TREE_DEPTH: usize = 32;
 
 /// Number of recent roots kept so a proof built against a slightly-stale root
 /// (one that was current when the prover fetched its path) still verifies.
-pub const ROOT_HISTORY_SIZE: usize = 64;
+/// Synchronized with off-chain `ROOT_HISTORY_LEN = 256` to prevent root-eviction
+/// griefing from self-transacts (#1746).
+pub const ROOT_HISTORY_SIZE: usize = 256;
 
 /// Poseidon(2) of two 32-byte field elements, via the syscall.
 ///
@@ -461,6 +463,30 @@ mod tests {
         assert!(
             t.append(leaf).is_err(),
             "append past 2^TREE_DEPTH must be rejected"
+        );
+    }
+
+    /// With ROOT_HISTORY_SIZE = 256, 32 self-transacts (64 leaf appends) do NOT
+    /// evict the victim's root from the history ring buffer (#1746).
+    #[test]
+    fn self_transacts_eviction_resistance_256_window_issue_1746() {
+        let mut t = empty();
+
+        // 1. Honest victim deposits or transacts at leaf 0
+        let mut victim_leaf = [0u8; 32];
+        victim_leaf[0] = 42;
+        let victim_root = t.append(victim_leaf).unwrap();
+        assert!(t.is_known_root(victim_root));
+
+        // 2. Attacker executes 32 self-transacts (appending 64 output commitments)
+        for leaf in pseudo_leaves(64, 1337) {
+            t.append(leaf).unwrap();
+        }
+
+        // 3. Verify victim's root is STILL in the 256-root history window!
+        assert!(
+            t.is_known_root(victim_root),
+            "victim root must survive 64 self-transact leaf appends in the 256-root buffer (#1746)"
         );
     }
 }
