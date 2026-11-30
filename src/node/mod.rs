@@ -43,6 +43,36 @@ pub mod transact_ingress;
 pub type TransactProofVerifier =
     Arc<dyn Fn(&crate::consensus::transact::TransactVerificationRequest) -> bool + Send + Sync>;
 
+/// Time-to-live for per-nullifier co-sign budget counters (#1750).
+/// After this duration, a nullifier's counter expires so a previously-exhausted
+/// or retried spend can recover without requiring a full node restart.
+pub const COSIGN_BUDGET_TTL: Duration = Duration::from_secs(300); // 5 minutes
+
+#[derive(Clone, Copy, Debug)]
+pub struct CosignBudgetEntry {
+    pub count: u32,
+    pub last_updated: std::time::Instant,
+}
+
+/// Verify proof of key possession for an advertised co-sign wallet (#1750).
+/// Verifies that `wallet_signature` is a valid Ed25519 signature over `node_id.0`
+/// produced by the private key corresponding to `wallet_str`.
+fn verify_wallet_possession(wallet_str: &str, node_id: &NodeId, sig_bytes: Option<&[u8]>) -> bool {
+    let sig_bytes = match sig_bytes {
+        Some(b) => b,
+        None => return false,
+    };
+    let pk = match Pubkey::from_str(wallet_str) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let sig = match solana_sdk::signature::Signature::try_from(sig_bytes) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    sig.verify(pk.as_ref(), &node_id.0)
+}
+
 pub struct Node {
     settings: Settings,
     network: Arc<NetworkManager>,
@@ -140,8 +170,8 @@ pub struct Node {
     /// peer can extract, while still leaving headroom for the leader's
     /// legitimate blockhash-expiry retries. Keyed on the nullifiers rather than
     /// the request id, so randomized proofs of the same spend cannot each claim
-    /// a fresh budget.
-    cosign_counts: Arc<Mutex<HashMap<String, u32>>>,
+    /// a fresh budget. Entries decay after COSIGN_BUDGET_TTL (#1750).
+    cosign_counts: Arc<Mutex<HashMap<String, CosignBudgetEntry>>>,
 }
 
 /// Build the compute-job authorization policy (F3) from `[compute]` settings.
@@ -250,10 +280,31 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                 // compute Coordinator.
                 if let Some(transact) = &self.transact_coordinator {
                     if node_info.node_type == NodeType::ResourceProvider {
+                        let verified_wallet = match &node_info.wallet_pubkey {
+                            Some(wallet) => {
+                                if verify_wallet_possession(
+                                    wallet,
+                                    &source,
+                                    node_info.wallet_signature.as_deref(),
+                                ) {
+                                    Some(wallet.clone())
+                                } else {
+                                    log::warn!(
+                                        "rejecting unauthenticated wallet claim {} from peer {:?}: \
+                                         missing or invalid proof of key possession (#1750)",
+                                        wallet,
+                                        source
+                                    );
+                                    None
+                                }
+                            }
+                            None => None,
+                        };
+
                         transact
                             .register_validator_with_wallet(
                                 source.clone(),
-                                node_info.wallet_pubkey.clone(),
+                                verified_wallet,
                             )
                             .await;
                     }
@@ -943,7 +994,7 @@ async fn cosign_settlement(
     cosign_keypair: Option<&Arc<Keypair>>,
     expected_program_id: &Pubkey,
     verified_transacts: &Arc<Mutex<HashMap<String, TransactVerificationRequest>>>,
-    cosign_counts: &Arc<Mutex<HashMap<String, u32>>>,
+    cosign_counts: &Arc<Mutex<HashMap<String, CosignBudgetEntry>>>,
     request: CoSignRequest,
 ) -> CoSignResponse {
     let request_id = request.request_id.clone();
@@ -1080,10 +1131,18 @@ async fn cosign_settlement(
     // undecodable request is declined earlier and never spends the budget.
     {
         let mut counts = cosign_counts.lock().await;
-        if cap_nullifiers
-            .iter()
-            .any(|nf| counts.get(nf).copied().unwrap_or(0) >= MAX_COSIGNS_PER_SETTLEMENT)
-        {
+        let now = std::time::Instant::now();
+
+        // Expire stale entries (#1750): if an entry is older than COSIGN_BUDGET_TTL,
+        // its counter is reset so a drained budget does not brick a spend until restart.
+        if cap_nullifiers.iter().any(|nf| {
+            if let Some(entry) = counts.get(nf) {
+                now.duration_since(entry.last_updated) < COSIGN_BUDGET_TTL
+                    && entry.count >= MAX_COSIGNS_PER_SETTLEMENT
+            } else {
+                false
+            }
+        }) {
             return declined("co-sign count limit reached for an input nullifier");
         }
         for nf in cap_nullifiers {
@@ -1097,7 +1156,15 @@ async fn cosign_settlement(
                     counts.remove(&victim);
                 }
             }
-            *counts.entry(nf).or_insert(0) += 1;
+            let entry = counts.entry(nf).or_insert(CosignBudgetEntry {
+                count: 0,
+                last_updated: now,
+            });
+            if now.duration_since(entry.last_updated) >= COSIGN_BUDGET_TTL {
+                entry.count = 0;
+            }
+            entry.count += 1;
+            entry.last_updated = now;
         }
     }
 
@@ -1322,27 +1389,8 @@ impl Node {
         // Initial empty resource contribution
         let resources = resource_monitor.get_contribution();
 
-        // Advertise the Solana wallet this node co-signs settlement with (#260)
-        // so peers can map this NodeId to the on-chain `(wallet, pda)` pair the
-        // settlement quorum requires. Derived from the bridge authority keypair
-        // (the validator's settlement key); `None` for non-bridge nodes or when
-        // the keypair is unavailable.
-        let wallet_pubkey = settings
-            .bridge
-            .authority_keypair_path
-            .as_deref()
-            .and_then(|p| crate::bridge::solana::pubkey_from_file(p).ok());
-
-        let node_info = NodeInfo {
-            id: node_id.clone(),
-            node_type: node_type.clone(),
-            resources,
-            address: settings.network.listen_address.clone(),
-            wallet_pubkey,
-        };
-
         // Load the full settlement keypair for co-signing (#260) — the same key
-        // whose pubkey is advertised above. A node without it declines co-sign
+        // whose pubkey is advertised in node_info. A node without it declines co-sign
         // requests rather than failing to start.
         let cosign_keypair = settings
             .bridge
@@ -1355,6 +1403,34 @@ impl Node {
                     None
                 }
             });
+
+        // Advertise the Solana wallet this node co-signs settlement with (#260)
+        // so peers can map this NodeId to the on-chain `(wallet, pda)` pair the
+        // settlement quorum requires. Include proof of key possession (#1750):
+        // an Ed25519 signature over this node's own NodeId bytes.
+        let wallet_pubkey = cosign_keypair
+            .as_ref()
+            .map(|kp| kp.pubkey().to_string())
+            .or_else(|| {
+                settings
+                    .bridge
+                    .authority_keypair_path
+                    .as_deref()
+                    .and_then(|p| crate::bridge::solana::pubkey_from_file(p).ok())
+            });
+
+        let wallet_signature = cosign_keypair
+            .as_ref()
+            .map(|kp| kp.sign_message(&node_id.0).as_ref().to_vec());
+
+        let node_info = NodeInfo {
+            id: node_id.clone(),
+            node_type: node_type.clone(),
+            resources,
+            address: settings.network.listen_address.clone(),
+            wallet_pubkey,
+            wallet_signature,
+        };
 
         let network_arc = Arc::new(network);
 
@@ -3633,5 +3709,64 @@ mod tests {
         assert!(node.shielded_pool.is_none());
         assert!(node.bridge.is_none());
         assert!(node.transact_coordinator.is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_wallet_possession_rejects_unauthenticated_claims() {
+        let wallet_kp = Keypair::new();
+        let other_kp = Keypair::new();
+        let node_id = NodeId(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let other_node_id = NodeId(vec![9, 9, 9, 9]);
+
+        let wallet_pubkey = wallet_kp.pubkey().to_string();
+
+        // 1. Valid signature over this node_id succeeds
+        let valid_sig = wallet_kp.sign_message(&node_id.0).as_ref().to_vec();
+        assert!(verify_wallet_possession(&wallet_pubkey, &node_id, Some(&valid_sig)));
+
+        // 2. Missing signature fails
+        assert!(!verify_wallet_possession(&wallet_pubkey, &node_id, None));
+
+        // 3. Signature by a different keypair fails
+        let invalid_sig = other_kp.sign_message(&node_id.0).as_ref().to_vec();
+        assert!(!verify_wallet_possession(&wallet_pubkey, &node_id, Some(&invalid_sig)));
+
+        // 4. Signature over a different node_id fails
+        let mismatched_node_id_sig = wallet_kp.sign_message(&other_node_id.0).as_ref().to_vec();
+        assert!(!verify_wallet_possession(&wallet_pubkey, &node_id, Some(&mismatched_node_id_sig)));
+
+        // 5. Invalid pubkey string fails cleanly
+        assert!(!verify_wallet_possession("not-a-valid-pubkey", &node_id, Some(&valid_sig)));
+    }
+
+    #[tokio::test]
+    async fn cosign_budget_expires_after_ttl() {
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let nullifier = "nullifier_test_abc".to_string();
+
+        // Simulate exhausted budget
+        let past = std::time::Instant::now() - COSIGN_BUDGET_TTL - Duration::from_secs(1);
+        counts.lock().await.insert(
+            nullifier.clone(),
+            CosignBudgetEntry {
+                count: MAX_COSIGNS_PER_SETTLEMENT,
+                last_updated: past,
+            },
+        );
+
+        // When updated after TTL, it should reset
+        let now = std::time::Instant::now();
+        let mut map = counts.lock().await;
+        let entry = map.entry(nullifier).or_insert(CosignBudgetEntry {
+            count: 0,
+            last_updated: now,
+        });
+        if now.duration_since(entry.last_updated) >= COSIGN_BUDGET_TTL {
+            entry.count = 0;
+        }
+        entry.count += 1;
+        entry.last_updated = now;
+
+        assert_eq!(entry.count, 1, "exhausted budget resets to 1 after TTL expiry");
     }
 }
