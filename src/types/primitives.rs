@@ -69,6 +69,10 @@ pub struct NodeInfo {
     /// do not participate in on-chain settlement.
     #[serde(default)]
     pub wallet_pubkey: Option<String>,
+    /// Optional Ed25519 signature by the claimed `wallet_pubkey` over `id.0` (the NodeId bytes),
+    /// proving possession of the claimed wallet private key (#1750).
+    #[serde(default)]
+    pub wallet_signature: Option<Vec<u8>>,
 }
 
 /// Status of a node
