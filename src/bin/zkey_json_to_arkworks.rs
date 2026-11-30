@@ -21,6 +21,7 @@
 //! against the verifying key and knows nothing about the QAP reduction.
 
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
+use ark_ec::{AffineRepr, pairing::Pairing};
 use ark_ff::{Field, PrimeField, Zero};
 use ark_groth16::{ProvingKey, VerifyingKey};
 use ark_serialize::CanonicalSerialize;
@@ -184,6 +185,25 @@ fn main() -> Res<()> {
         )
         .into());
     }
+    if zkey.num_public == 0 {
+        return Err("nPublic must be greater than 0".into());
+    }
+    if zkey.num_vars < zkey.ic.len() {
+        return Err(format!(
+            "nVars {} is less than IC length {}",
+            zkey.num_vars,
+            zkey.ic.len()
+        )
+        .into());
+    }
+    if zkey.c.len() != zkey.num_vars {
+        return Err(format!(
+            "C has {} entries, expected nVars = {}",
+            zkey.c.len(),
+            zkey.num_vars
+        )
+        .into());
+    }
 
     // `C` carries a hole for every public wire; the remainder is `l_query`,
     // in order. Anything else means the file does not describe the layout we
@@ -227,6 +247,35 @@ fn main() -> Res<()> {
         h_query: g1_vec(&zkey.h_exps, "hExps")?,
         l_query,
     };
+
+    // The verifying key generators must not be the identity. snarkjs encodes
+    // the identity as z = 0; `g1`/`g2` accept that for sparse query vectors,
+    // but a zero VK element collapses the pairing equation and allows proofs
+    // against a degenerate key.
+    if pk.vk.alpha_g1.is_zero()
+        || pk.vk.beta_g2.is_zero()
+        || pk.vk.gamma_g2.is_zero()
+        || pk.vk.delta_g2.is_zero()
+        || pk.beta_g1.is_zero()
+        || pk.delta_g1.is_zero()
+    {
+        return Err("verifying key elements must not be the identity".into());
+    }
+
+    // The G1 and G2 encodings of beta and delta must be consistent: the same
+    // scalar must have been multiplied into both groups, otherwise the key is
+    // not a valid Groth16 key and the pairing equation can be trivially
+    // satisfied by an adversary.
+    if Bn254::pairing(pk.beta_g1.clone().into(), G2Affine::generator().into())
+        != Bn254::pairing(G1Affine::generator().into(), pk.vk.beta_g2.clone().into())
+    {
+        return Err("beta pairing mismatch between G1 and G2".into());
+    }
+    if Bn254::pairing(pk.delta_g1.clone().into(), G2Affine::generator().into())
+        != Bn254::pairing(G1Affine::generator().into(), pk.vk.delta_g2.clone().into())
+    {
+        return Err("delta pairing mismatch between G1 and G2".into());
+    }
 
     let mut bytes = Vec::new();
     pk.serialize_compressed(&mut bytes)?;
