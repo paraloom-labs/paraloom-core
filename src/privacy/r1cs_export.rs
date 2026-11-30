@@ -47,9 +47,15 @@ const SECTION_WIRE2LABEL: u32 = 3;
 /// Terms that repeat a wire are summed rather than emitted twice, and terms
 /// that cancel to zero are dropped — a duplicate wire index is not something
 /// the readers agree on how to handle.
-fn write_lc(out: &mut Vec<u8>, row: &[(Fr, usize)]) {
+fn write_lc(out: &mut Vec<u8>, row: &[(Fr, usize)], num_wires: usize) -> io::Result<()> {
     let mut terms: BTreeMap<usize, Fr> = BTreeMap::new();
     for (coeff, wire) in row {
+        if *wire >= num_wires {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("wire index {} is out of range for {} wires", wire, num_wires),
+            ));
+        }
         *terms.entry(*wire).or_insert_with(Fr::zero) += coeff;
     }
     terms.retain(|_, coeff| !coeff.is_zero());
@@ -61,6 +67,7 @@ fn write_lc(out: &mut Vec<u8>, row: &[(Fr, usize)]) {
         bytes.resize(FIELD_SIZE as usize, 0);
         out.extend_from_slice(&bytes);
     }
+    Ok(())
 }
 
 fn section(out: &mut impl Write, kind: u32, body: &[u8]) -> io::Result<()> {
@@ -73,7 +80,24 @@ fn section(out: &mut impl Write, kind: u32, body: &[u8]) -> io::Result<()> {
 pub fn write_r1cs(out: &mut impl Write, matrices: &ConstraintMatrices<Fr>) -> io::Result<()> {
     let num_instance = matrices.num_instance_variables;
     let num_witness = matrices.num_witness_variables;
-    let num_wires = num_instance + num_witness;
+    if num_instance == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "num_instance_variables must be > 0",
+        ));
+    }
+    if matrices.a.len() != matrices.num_constraints
+        || matrices.b.len() != matrices.num_constraints
+        || matrices.c.len() != matrices.num_constraints
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "matrix row count does not match num_constraints",
+        ));
+    }
+    let num_wires = num_instance.checked_add(num_witness).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "wire count overflow")
+    })?;
 
     out.write_all(MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
@@ -101,9 +125,9 @@ pub fn write_r1cs(out: &mut impl Write, matrices: &ConstraintMatrices<Fr>) -> io
     let mut constraints = Vec::new();
     let rows = |m: &Matrix<Fr>, i: usize| m.get(i).cloned().unwrap_or_default();
     for i in 0..matrices.num_constraints {
-        write_lc(&mut constraints, &rows(&matrices.a, i));
-        write_lc(&mut constraints, &rows(&matrices.b, i));
-        write_lc(&mut constraints, &rows(&matrices.c, i));
+        write_lc(&mut constraints, &rows(&matrices.a, i), num_wires)?;
+        write_lc(&mut constraints, &rows(&matrices.b, i), num_wires)?;
+        write_lc(&mut constraints, &rows(&matrices.c, i), num_wires)?;
     }
     section(out, SECTION_CONSTRAINTS, &constraints)?;
 
@@ -283,5 +307,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_zero_instance_variables() {
+        let mut matrices = transact_v3_matrices();
+        matrices.num_instance_variables = 0;
+        let mut out = Vec::new();
+        let err = write_r1cs(&mut out, &matrices).expect_err("zero instances should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("num_instance_variables"));
+    }
+
+    #[test]
+    fn rejects_matrix_row_mismatch() {
+        let mut matrices = transact_v3_matrices();
+        // Make the declared constraint count inconsistent with the matrix rows.
+        matrices.num_constraints += 1;
+        let mut out = Vec::new();
+        let err = write_r1cs(&mut out, &matrices).expect_err("mismatched rows should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("matrix row count"));
     }
 }
