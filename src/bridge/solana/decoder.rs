@@ -34,8 +34,10 @@ pub const LISTENER_TX_ENCODING: UiTransactionEncoding = UiTransactionEncoding::J
 /// Returns an empty vector if the transaction does not target the
 /// Paraloom program, the encoding is not the expected raw JSON form,
 /// or no instruction matches the deposit discriminator. Address-table-
-/// lookup transactions are skipped with a warning — none of the deposit
-/// flows in v0.3 are expected to use LUTs.
+/// lookup (v0) transactions are supported (#1744): any accounts loaded
+/// via LUTs in `meta.loaded_addresses` (writable and readonly) are merged
+/// with the static `account_keys` in canonical runtime order to resolve
+/// compiled instruction account indices correctly.
 pub fn extract_deposit_events(
     signature: &str,
     confirmed: &EncodedConfirmedTransactionWithStatusMeta,
@@ -78,7 +80,17 @@ pub fn extract_deposit_events(
         }
     };
 
-    let account_keys = match parse_account_keys(&raw.account_keys) {
+    let mut all_keys_raw = raw.account_keys.clone();
+    if let Some(meta) = &confirmed.transaction.meta {
+        if let solana_transaction_status::option_serializer::OptionSerializer::Some(loaded) =
+            &meta.loaded_addresses
+        {
+            all_keys_raw.extend(loaded.writable.iter().cloned());
+            all_keys_raw.extend(loaded.readonly.iter().cloned());
+        }
+    }
+
+    let account_keys = match parse_account_keys(&all_keys_raw) {
         Ok(keys) => keys,
         Err(bad) => {
             log::warn!(
@@ -515,5 +527,201 @@ mod tests {
         };
 
         assert!(decode_compiled_deposit(&ix, &account_keys, &program_id).is_none());
+    }
+
+    #[test]
+    fn decodes_v0_deposit_with_address_lookup_table_loaded_depositor() {
+        use solana_sdk::message::MessageHeader;
+        use solana_sdk::signature::Signature;
+        use solana_transaction_status::option_serializer::OptionSerializer;
+        use solana_transaction_status::{
+            EncodedTransactionWithStatusMeta, UiLoadedAddresses, UiRawMessage, UiTransaction,
+            UiTransactionStatusMeta,
+        };
+
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+
+        // Static keys only carry bridge accounts and program_id.
+        // `depositor` is resolved dynamically via address lookup table (meta.loaded_addresses.writable).
+        let static_keys = vec![
+            other.to_string(),      // 0: bridge_state
+            other.to_string(),      // 1: bridge_vault
+            other.to_string(),      // 2: merkle_tree
+            program_id.to_string(), // 3: program_id
+        ];
+
+        let amount = 2_500_000u64;
+        let pubkey = [11u8; 32];
+        let blinding = [13u8; 32];
+        let payload = DepositNoteInstructionData {
+            amount,
+            pubkey,
+            blinding,
+        };
+        let mut bytes = discriminators::DEPOSIT_NOTE.to_vec();
+        bytes.extend_from_slice(&borsh::to_vec(&payload).unwrap());
+
+        // Compiled instruction references depositor at index 4 (first index in loaded_addresses.writable).
+        let ix = UiCompiledInstruction {
+            program_id_index: 3,
+            accounts: vec![0, 1, 2, 4],
+            data: bs58::encode(bytes).into_string(),
+            stack_height: None,
+        };
+
+        let raw = UiRawMessage {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 2,
+            },
+            account_keys: static_keys,
+            recent_blockhash: Pubkey::default().to_string(),
+            instructions: vec![ix],
+            address_table_lookups: None,
+        };
+
+        let tx = EncodedConfirmedTransactionWithStatusMeta {
+            slot: 12345,
+            transaction: EncodedTransactionWithStatusMeta {
+                transaction: EncodedTransaction::Json(UiTransaction {
+                    signatures: vec![Signature::default().to_string()],
+                    message: UiMessage::Raw(raw),
+                }),
+                meta: Some(UiTransactionStatusMeta {
+                    status: Ok(()),
+                    err: None,
+                    fee: 5000,
+                    pre_balances: vec![],
+                    post_balances: vec![],
+                    inner_instructions: OptionSerializer::None,
+                    log_messages: OptionSerializer::None,
+                    pre_token_balances: OptionSerializer::None,
+                    post_token_balances: OptionSerializer::None,
+                    rewards: OptionSerializer::None,
+                    loaded_addresses: OptionSerializer::Some(UiLoadedAddresses {
+                        writable: vec![depositor.to_string()],
+                        readonly: vec![],
+                    }),
+                    return_data: OptionSerializer::None,
+                    compute_units_consumed: OptionSerializer::None,
+                    cost_units: OptionSerializer::None,
+                }),
+                version: None,
+            },
+            block_time: None,
+        };
+
+        let events = extract_deposit_events(&Signature::default().to_string(), &tx, &program_id);
+        assert_eq!(events.len(), 1, "v0 LUT transaction with loaded depositor must emit 1 deposit event");
+        assert_eq!(events[0].amount, amount);
+        assert_eq!(events[0].recipient, pubkey);
+        assert_eq!(events[0].randomness, blinding);
+        assert_eq!(events[0].from, depositor.to_bytes());
+        assert_eq!(events[0].asset_id, crate::privacy::types::NATIVE_SOL_ASSET);
+    }
+
+    #[test]
+    fn decodes_v0_spl_deposit_with_address_lookup_table_loaded_mint() {
+        use solana_sdk::message::MessageHeader;
+        use solana_sdk::signature::Signature;
+        use solana_transaction_status::option_serializer::OptionSerializer;
+        use solana_transaction_status::{
+            EncodedTransactionWithStatusMeta, UiLoadedAddresses, UiRawMessage, UiTransaction,
+            UiTransactionStatusMeta,
+        };
+
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+
+        // Static keys: [bridge_state(0), asset_config(1), asset_vault(2), depositor_ta(3), merkle_tree(4), depositor(5), token_program(6), program_id(7)]
+        // Mint(8) is loaded via readonly LUT address.
+        let static_keys = vec![
+            other.to_string(),
+            other.to_string(),
+            other.to_string(),
+            other.to_string(),
+            other.to_string(),
+            depositor.to_string(),
+            other.to_string(),
+            program_id.to_string(),
+        ];
+
+        let amount = 10_000_000u64;
+        let pubkey = [21u8; 32];
+        let blinding = [22u8; 32];
+        let payload = DepositNoteInstructionData {
+            amount,
+            pubkey,
+            blinding,
+        };
+        let mut bytes = discriminators::DEPOSIT_NOTE_SPL.to_vec();
+        bytes.extend_from_slice(&borsh::to_vec(&payload).unwrap());
+
+        // deposit_note_spl accounts: bridge_state(0), asset_config(1), mint(8), asset_vault(2), depositor_ta(3), merkle_tree(4), depositor(5), token_program(6)
+        let ix = UiCompiledInstruction {
+            program_id_index: 7,
+            accounts: vec![0, 1, 8, 2, 3, 4, 5, 6],
+            data: bs58::encode(bytes).into_string(),
+            stack_height: None,
+        };
+
+        let raw = UiRawMessage {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 2,
+            },
+            account_keys: static_keys,
+            recent_blockhash: Pubkey::default().to_string(),
+            instructions: vec![ix],
+            address_table_lookups: None,
+        };
+
+        let tx = EncodedConfirmedTransactionWithStatusMeta {
+            slot: 12346,
+            transaction: EncodedTransactionWithStatusMeta {
+                transaction: EncodedTransaction::Json(UiTransaction {
+                    signatures: vec![Signature::default().to_string()],
+                    message: UiMessage::Raw(raw),
+                }),
+                meta: Some(UiTransactionStatusMeta {
+                    status: Ok(()),
+                    err: None,
+                    fee: 5000,
+                    pre_balances: vec![],
+                    post_balances: vec![],
+                    inner_instructions: OptionSerializer::None,
+                    log_messages: OptionSerializer::None,
+                    pre_token_balances: OptionSerializer::None,
+                    post_token_balances: OptionSerializer::None,
+                    rewards: OptionSerializer::None,
+                    loaded_addresses: OptionSerializer::Some(UiLoadedAddresses {
+                        writable: vec![],
+                        readonly: vec![mint.to_string()],
+                    }),
+                    return_data: OptionSerializer::None,
+                    compute_units_consumed: OptionSerializer::None,
+                    cost_units: OptionSerializer::None,
+                }),
+                version: None,
+            },
+            block_time: None,
+        };
+
+        let events = extract_deposit_events(&Signature::default().to_string(), &tx, &program_id);
+        assert_eq!(events.len(), 1, "v0 LUT SPL deposit with loaded mint must emit 1 deposit event");
+        assert_eq!(events[0].amount, amount);
+        assert_eq!(events[0].recipient, pubkey);
+        assert_eq!(events[0].randomness, blinding);
+        assert_eq!(events[0].from, depositor.to_bytes());
+        assert_eq!(
+            events[0].asset_id,
+            crate::privacy::poseidon_circom::mint_to_asset(&mint.to_bytes())
+        );
     }
 }
