@@ -128,9 +128,9 @@ pub struct BridgeConfig {
     /// `transfer_ingress_address`. A client POSTs a 2-in/2-out transact (pure
     /// shielded transfer or withdrawal) here and the node broadcasts it into
     /// the consensus mesh. Triggers consensus, so it defaults to an empty
-    /// string (disabled). `#[serde(default)]` so a config predating this
-    /// field still parses (and stays disabled) instead of failing to load.
-    #[serde(default)]
+    /// string (disabled). `#[serde(default = "default_transact_ingress_address")]`
+    /// reads `BRIDGE_TRANSACT_INGRESS_ADDRESS` from the process environment.
+    #[serde(default = "default_transact_ingress_address")]
     pub transact_ingress_address: String,
 
     /// Shared bearer token the write-surface ingress endpoints
@@ -140,9 +140,10 @@ pub struct BridgeConfig {
     /// ingress exposed beyond loopback cannot be driven by an unauthenticated
     /// caller. Empty (the default) keeps the historical
     /// no-auth behaviour, which is only safe on a loopback/management interface.
-    /// `#[serde(default)]` so a config predating this field still parses (and
-    /// gets the empty, no-auth default) instead of failing to load.
-    #[serde(default)]
+    /// `#[serde(default = "default_ingress_token")]` reads `BRIDGE_INGRESS_TOKEN`
+    /// from the process environment so container/systemd secret injection works
+    /// even when `[bridge]` is present in `validator.toml`.
+    #[serde(default = "default_ingress_token")]
     pub ingress_token: String,
 
     /// When true (the default) the node settles consensus-approved withdrawals
@@ -199,8 +200,26 @@ pub struct BridgeConfig {
 }
 
 /// Default cluster tag ([`BridgeConfig::cluster_tag`]).
+/// Reads `BRIDGE_CLUSTER_TAG` from the process environment (trimmed, non-empty),
+/// falling back to `"mainnet-beta"`.
 fn default_cluster_tag() -> String {
-    "mainnet-beta".to_string()
+    std::env::var("BRIDGE_CLUSTER_TAG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mainnet-beta".to_string())
+}
+
+/// Default ingress token ([`BridgeConfig::ingress_token`]).
+/// Reads `BRIDGE_INGRESS_TOKEN` from the process environment, falling back to empty.
+fn default_ingress_token() -> String {
+    std::env::var("BRIDGE_INGRESS_TOKEN").unwrap_or_default()
+}
+
+/// Default transact ingress address ([`BridgeConfig::transact_ingress_address`]).
+/// Reads `BRIDGE_TRANSACT_INGRESS_ADDRESS` from the process environment, falling back to empty.
+fn default_transact_ingress_address() -> String {
+    std::env::var("BRIDGE_TRANSACT_INGRESS_ADDRESS").unwrap_or_default()
 }
 
 impl Default for BridgeConfig {
@@ -238,16 +257,14 @@ impl Default for BridgeConfig {
                 .unwrap_or_default(),
             transfer_ingress_address: std::env::var("BRIDGE_TRANSFER_INGRESS_ADDRESS")
                 .unwrap_or_default(),
-            transact_ingress_address: std::env::var("BRIDGE_TRANSACT_INGRESS_ADDRESS")
-                .unwrap_or_default(),
-            ingress_token: std::env::var("BRIDGE_INGRESS_TOKEN").unwrap_or_default(),
+            transact_ingress_address: default_transact_ingress_address(),
+            ingress_token: default_ingress_token(),
             use_cosign_settlement: default_use_cosign_settlement(),
             consensus_min_validators: None,
             consensus_total_validators: None,
             consensus_min_reputation: None,
             cursor_path: None,
-            cluster_tag: std::env::var("BRIDGE_CLUSTER_TAG")
-                .unwrap_or_else(|_| default_cluster_tag()),
+            cluster_tag: default_cluster_tag(),
         }
     }
 }
@@ -262,6 +279,9 @@ fn default_use_cosign_settlement() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn consensus_thresholds_default_to_none() {
@@ -297,6 +317,86 @@ mod tests {
         assert_eq!(cfg.consensus_min_validators, Some(2));
         assert_eq!(cfg.consensus_total_validators, Some(3));
         assert_eq!(cfg.consensus_min_reputation, None);
+    }
+
+    #[test]
+    fn bridge_config_deserialization_and_default_parity() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        std::env::set_var("BRIDGE_INGRESS_TOKEN", "secret-bearer-token-123");
+        std::env::set_var("BRIDGE_CLUSTER_TAG", "devnet");
+        std::env::set_var("BRIDGE_TRANSACT_INGRESS_ADDRESS", "127.0.0.1:9199");
+
+        let default_cfg = BridgeConfig::default();
+        assert_eq!(default_cfg.ingress_token, "secret-bearer-token-123");
+        assert_eq!(default_cfg.cluster_tag, "devnet");
+        assert_eq!(default_cfg.transact_ingress_address, "127.0.0.1:9199");
+
+        // Parse standard TOML omitting ingress_token, cluster_tag and transact_ingress_address
+        let toml_cfg: BridgeConfig = toml::from_str(
+            r#"
+            solana_rpc_url = "http://localhost:8899"
+            program_id = "8gPsRSm1CAw38mfzc1bcLMUXyFN7LnS8k6CV5hPUTWrP"
+            poll_interval_secs = 5
+            enabled = true
+            event_lag_warn_threshold_slots = 1500
+            withdrawal_expiration_window_slots = 150
+            merkle_path_query_address = "127.0.0.1:9090"
+            withdrawal_ingress_address = ""
+            transfer_ingress_address = ""
+            "#,
+        )
+        .expect("config parses from toml");
+
+        assert_eq!(toml_cfg.ingress_token, "secret-bearer-token-123");
+        assert_eq!(toml_cfg.cluster_tag, "devnet");
+        assert_eq!(toml_cfg.transact_ingress_address, "127.0.0.1:9199");
+
+        std::env::remove_var("BRIDGE_INGRESS_TOKEN");
+        std::env::remove_var("BRIDGE_CLUSTER_TAG");
+        std::env::remove_var("BRIDGE_TRANSACT_INGRESS_ADDRESS");
+    }
+
+    #[test]
+    fn bridge_config_toml_explicit_override_takes_precedence() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        std::env::set_var("BRIDGE_INGRESS_TOKEN", "env-token");
+        std::env::set_var("BRIDGE_CLUSTER_TAG", "devnet");
+
+        let toml_cfg: BridgeConfig = toml::from_str(
+            r#"
+            solana_rpc_url = "http://localhost:8899"
+            program_id = ""
+            poll_interval_secs = 5
+            enabled = true
+            event_lag_warn_threshold_slots = 1500
+            withdrawal_expiration_window_slots = 150
+            merkle_path_query_address = "127.0.0.1:9090"
+            withdrawal_ingress_address = ""
+            transfer_ingress_address = ""
+            ingress_token = "toml-override-token"
+            cluster_tag = "custom-testnet"
+            "#,
+        )
+        .expect("config parses with overrides");
+
+        assert_eq!(toml_cfg.ingress_token, "toml-override-token");
+        assert_eq!(toml_cfg.cluster_tag, "custom-testnet");
+
+        std::env::remove_var("BRIDGE_INGRESS_TOKEN");
+        std::env::remove_var("BRIDGE_CLUSTER_TAG");
+    }
+
+    #[test]
+    fn cluster_tag_trims_and_handles_whitespace() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        std::env::set_var("BRIDGE_CLUSTER_TAG", "   ");
+        assert_eq!(default_cluster_tag(), "mainnet-beta");
+
+        std::env::set_var("BRIDGE_CLUSTER_TAG", "  devnet-2  \n");
+        assert_eq!(default_cluster_tag(), "devnet-2");
+
+        std::env::remove_var("BRIDGE_CLUSTER_TAG");
+        assert_eq!(default_cluster_tag(), "mainnet-beta");
     }
 }
 
