@@ -8,7 +8,7 @@ use anchor_lang::prelude::*;
 use anchor_lang::{InstructionData, ToAccountMetas};
 use paraloom_program::merkle_tree::{IncrementalMerkleTree, TREE_DEPTH, ZERO_HASHES};
 use paraloom_program::{accounts, instruction, AssetConfig};
-use solana_program_test::{tokio, ProgramTest};
+use solana_program_test::tokio;
 use solana_sdk::{
     account::Account,
     instruction::Instruction,
@@ -311,4 +311,198 @@ async fn deposit_note_spl_closed_until_cap_opened() {
     tx.sign(&[&depositor], blockhash);
     let result = banks.process_transaction(tx).await;
     assert!(result.is_err(), "deposits are closed at cap 0");
+}
+
+/// A deposit below `MIN_SPL_DEPOSIT_AMOUNT` (e.g. 1 unit or 999 units) is rejected (#1745).
+/// This prevents root eviction griefing where an attacker floods 64 x 1-unit SPL dust
+/// deposits to cycle the 64-root history ring buffer and evict legitimate users' roots.
+#[tokio::test]
+async fn deposit_note_spl_rejects_sub_minimum_deposit() {
+    let program_id = paraloom_program::ID;
+    let mut pt = program_test(program_id);
+    let (program_data_pda, upgrade_authority) = add_program_data(&mut pt, program_id);
+    let mint = add_stake_mint(&mut pt, Pubkey::new_unique());
+
+    let depositor = Keypair::new();
+    pt.add_account(
+        depositor.pubkey(),
+        Account {
+            lamports: 1_000_000_000,
+            data: vec![],
+            owner: system_program::ID,
+            executable: false,
+            rent_epoch: 0,
+        },
+    );
+    let depositor_token = add_token_account(&mut pt, mint, depositor.pubkey(), DEPOSITOR_FUND);
+
+    let (mut banks, _payer, blockhash) = pt.start().await;
+    init_spl_pool(
+        &mut banks,
+        program_id,
+        &upgrade_authority,
+        program_data_pda,
+        blockhash,
+        mint,
+        DEPOSITOR_FUND,
+    )
+    .await;
+
+    // Test 1: 1 unit SPL dust deposit (the attack vector from #1745)
+    let ix_1 = deposit_spl_ix(program_id, mint, depositor.pubkey(), depositor_token, 1);
+    let mut tx = Transaction::new_with_payer(&[ix_1], Some(&depositor.pubkey()));
+    tx.sign(&[&depositor], blockhash);
+    let result_1 = banks.process_transaction(tx).await;
+    assert!(
+        result_1.is_err(),
+        "a 1-unit SPL dust deposit must be rejected by the minimum deposit floor"
+    );
+
+    // Test 2: deposit strictly below MIN_SPL_DEPOSIT_AMOUNT (MIN_SPL_DEPOSIT_AMOUNT - 1)
+    let ix_sub = deposit_spl_ix(
+        program_id,
+        mint,
+        depositor.pubkey(),
+        depositor_token,
+        paraloom_program::MIN_SPL_DEPOSIT_AMOUNT - 1,
+    );
+    let mut tx = Transaction::new_with_payer(&[ix_sub], Some(&depositor.pubkey()));
+    tx.sign(&[&depositor], blockhash);
+    let result_sub = banks.process_transaction(tx).await;
+    assert!(
+        result_sub.is_err(),
+        "a deposit strictly below MIN_SPL_DEPOSIT_AMOUNT must be rejected"
+    );
+
+    // Verify merkle tree is untouched: next_index == 0
+    let (tree_pda, _) = Pubkey::find_program_address(&[b"merkle_tree"], &program_id);
+    let raw = banks.get_account(tree_pda).await.unwrap().unwrap();
+    let tree = IncrementalMerkleTree::try_deserialize(&mut raw.data.as_slice()).unwrap();
+    assert_eq!(tree.next_index, 0, "no leaf appended on sub-minimum deposits");
+
+    // Test 3: exactly MIN_SPL_DEPOSIT_AMOUNT succeeds
+    let ix_min = deposit_spl_ix(
+        program_id,
+        mint,
+        depositor.pubkey(),
+        depositor_token,
+        paraloom_program::MIN_SPL_DEPOSIT_AMOUNT,
+    );
+    let mut tx = Transaction::new_with_payer(&[ix_min], Some(&depositor.pubkey()));
+    tx.sign(&[&depositor], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+
+    let raw = banks.get_account(tree_pda).await.unwrap().unwrap();
+    let tree = IncrementalMerkleTree::try_deserialize(&mut raw.data.as_slice()).unwrap();
+    assert_eq!(
+        tree.next_index, 1,
+        "exactly MIN_SPL_DEPOSIT_AMOUNT appends one leaf"
+    );
+    assert!(tree.is_known_root(tree.root));
+}
+
+/// Verify that 64 x 1-unit SPL dust deposit attempts fail to evict an honest user's root (#1745).
+#[tokio::test]
+async fn spl_root_eviction_griefing_attempt_neutralized() {
+    let program_id = paraloom_program::ID;
+    let mut pt = program_test(program_id);
+    let (program_data_pda, upgrade_authority) = add_program_data(&mut pt, program_id);
+    let mint = add_stake_mint(&mut pt, Pubkey::new_unique());
+
+    let honest_user = Keypair::new();
+    let attacker = Keypair::new();
+    for kp in [&honest_user, &attacker] {
+        pt.add_account(
+            kp.pubkey(),
+            Account {
+                lamports: 1_000_000_000,
+                data: vec![],
+                owner: system_program::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    let honest_token = add_token_account(&mut pt, mint, honest_user.pubkey(), DEPOSITOR_FUND);
+    let attacker_token = add_token_account(&mut pt, mint, attacker.pubkey(), DEPOSITOR_FUND);
+
+    let (mut banks, _payer, blockhash) = pt.start().await;
+    init_spl_pool(
+        &mut banks,
+        program_id,
+        &upgrade_authority,
+        program_data_pda,
+        blockhash,
+        mint,
+        DEPOSITOR_FUND * 2,
+    )
+    .await;
+
+    let (tree_pda, _) = Pubkey::find_program_address(&[b"merkle_tree"], &program_id);
+
+    // 1. Honest user deposits a valid SPL note
+    let ix_honest = deposit_spl_ix(
+        program_id,
+        mint,
+        honest_user.pubkey(),
+        honest_token,
+        DEPOSIT,
+    );
+    let mut tx = Transaction::new_with_payer(&[ix_honest], Some(&honest_user.pubkey()));
+    tx.sign(&[&honest_user], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+
+    let raw = banks.get_account(tree_pda).await.unwrap().unwrap();
+    let tree = IncrementalMerkleTree::try_deserialize(&mut raw.data.as_slice()).unwrap();
+    let honest_root = tree.root;
+    assert_eq!(tree.next_index, 1);
+    assert!(tree.is_known_root(honest_root));
+
+    // 2. Attacker attempts 64 x 1-unit SPL dust deposits to evict honest_root
+    let (asset_vault, _, asset_config) = asset_vault_pdas(program_id, mint);
+    let (bridge_state_pda, _) = Pubkey::find_program_address(&[b"bridge_state"], &program_id);
+
+    for i in 0..64u8 {
+        let mut evil_pubkey = [0u8; 32];
+        evil_pubkey[0] = i;
+        let mut evil_blinding = [0u8; 32];
+        evil_blinding[0] = i.wrapping_add(1);
+
+        let evil_ix = Instruction {
+            program_id,
+            data: instruction::DepositNoteSpl {
+                amount: 1,
+                pubkey: evil_pubkey,
+                blinding: evil_blinding,
+            }
+            .data(),
+            accounts: accounts::DepositNoteSpl {
+                bridge_state: bridge_state_pda,
+                asset_config,
+                mint,
+                asset_vault,
+                depositor_token_account: attacker_token,
+                merkle_tree: tree_pda,
+                depositor: attacker.pubkey(),
+                token_program: spl_token::id(),
+            }
+            .to_account_metas(None),
+        };
+
+        let mut tx = Transaction::new_with_payer(&[evil_ix], Some(&attacker.pubkey()));
+        tx.sign(&[&attacker], blockhash);
+        let res = banks.process_transaction(tx).await;
+        assert!(res.is_err(), "attacker 1-unit SPL dust deposit must be rejected");
+    }
+
+    // 3. Check tree state: next_index is still 1, and honest_root is intact and known!
+    let raw = banks.get_account(tree_pda).await.unwrap().unwrap();
+    let tree = IncrementalMerkleTree::try_deserialize(&mut raw.data.as_slice()).unwrap();
+    assert_eq!(tree.next_index, 1, "attacker could not advance tree index with dust");
+    assert_eq!(tree.root, honest_root, "tree root was not modified");
+    assert!(
+        tree.is_known_root(honest_root),
+        "honest root was not evicted from 64-root history"
+    );
 }

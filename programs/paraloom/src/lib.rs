@@ -20,6 +20,13 @@ declare_id!("8gPsRSm1CAw38mfzc1bcLMUXyFN7LnS8k6CV5hPUTWrP");
 
 pub const MIN_VALIDATOR_STAKE: u64 = 1_000_000_000; // 1 SOL for devnet testing
 
+/// Minimum deposit floor on SPL token deposits: 1000 raw token units (#1745).
+/// Enforces a minimum deposit floor on `deposit_note_spl` to prevent root eviction
+/// griefing where an attacker floods 64 x 1-unit SPL dust deposits to cycle the
+/// 64-root history ring buffer at negligible cost and evict legitimate users'
+/// roots, causing their spend settlements to fail with UnknownMerkleRoot.
+pub const MIN_SPL_DEPOSIT_AMOUNT: u64 = 1000;
+
 /// Recommended PARALOOM-token stake floor for the dual-stake (tokenomics.mdx):
 /// 1,000,000 PARALOOM = 1e12 base units at 6 decimals, roughly at parity with
 /// the 1-SOL floor at launch prices. The token is slashable collateral and a
@@ -1311,7 +1318,10 @@ pub mod paraloom_program {
         blinding: [u8; 32],
     ) -> Result<()> {
         require!(!ctx.accounts.bridge_state.paused, BridgeError::BridgePaused);
-        require!(amount > 0, BridgeError::InvalidAmount);
+        // Minimum deposit floor (#1745): reject dust deposits (< 1000 base units)
+        // to prevent root eviction griefing in the 64-root history ring buffer,
+        // mirroring the native deposit floor (#1661).
+        require!(amount >= MIN_SPL_DEPOSIT_AMOUNT, BridgeError::InvalidAmount);
         require_canonical_field(&pubkey, BridgeError::NonCanonicalFieldElement)?;
         require_canonical_field(&blinding, BridgeError::NonCanonicalFieldElement)?;
 
