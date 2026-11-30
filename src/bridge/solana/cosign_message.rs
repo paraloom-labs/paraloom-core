@@ -54,17 +54,26 @@ pub enum SettlementParams {
     /// An SPL-token `transact_spl` settlement (#779): the same 2-in/2-out spend
     /// but the payout leaves `mint`'s per-asset vault and `recipient` is the
     /// recipient **token account**. The settling validator's fee token account
-    /// is derived from the payload `authority` + `mint` (its ATA), so every
-    /// co-signer builds the same instruction without an extra field.
+    /// is derived from the payload `authority` + `mint` (its ATA) under the mint's
+    /// `token_program` (supporting both classic SPL Token and Token-2022).
     TransactSpl {
         recipient_token_account: [u8; 32],
         mint: [u8; 32],
+        /// Token program owning the mint: classic SPL Token (`Tokenkeg...`) or Token-2022 (`Tokenz...`).
+        /// Defaulted to classic SPL token program so older payloads deserialize identically.
+        #[serde(default = "default_token_program")]
+        token_program: [u8; 32],
         nullifiers: [[u8; 32]; 2],
         output_commitments: [[u8; 32]; 2],
         root: [u8; 32],
         ext_amount: i64,
         proof: Vec<u8>,
     },
+}
+
+/// Default token program ID for classic SPL tokens (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
+pub fn default_token_program() -> [u8; 32] {
+    super::instructions::SPL_TOKEN_PROGRAM_ID.to_bytes()
 }
 
 /// Everything needed to rebuild the settlement transaction message a co-signer
@@ -190,6 +199,7 @@ pub fn build_settlement_message(payload: &CoSignPayload) -> Result<Message> {
         SettlementParams::TransactSpl {
             recipient_token_account,
             mint,
+            token_program,
             nullifiers,
             output_commitments,
             root,
@@ -198,12 +208,13 @@ pub fn build_settlement_message(payload: &CoSignPayload) -> Result<Message> {
         } => {
             let mint_pk = Pubkey::new_from_array(*mint);
             let recipient_ta = Pubkey::new_from_array(*recipient_token_account);
+            let token_program_pk = Pubkey::new_from_array(*token_program);
             // The settling validator's fee lands in its own ATA for the mint,
-            // derived deterministically so every co-signer builds the same ix.
+            // derived deterministically using the mint's token program so every co-signer builds the same ix.
             let fee_ta = super::instructions::derive_associated_token_address(
                 &authority,
                 &mint_pk,
-                &super::instructions::SPL_TOKEN_PROGRAM_ID,
+                &token_program_pk,
             );
             super::instructions::create_transact_spl_instruction(
                 &program_id,
@@ -211,7 +222,7 @@ pub fn build_settlement_message(payload: &CoSignPayload) -> Result<Message> {
                 &mint_pk,
                 &recipient_ta,
                 &fee_ta,
-                &super::instructions::SPL_TOKEN_PROGRAM_ID,
+                &token_program_pk,
                 *nullifiers,
                 *output_commitments,
                 *root,
@@ -325,5 +336,106 @@ mod tests {
         // A quorum exactly at the cap still builds (the bound is inclusive).
         payload.quorum_validators = vec![[7u8; 32]; MAX_QUORUM_COSIGNERS];
         build_settlement_message(&payload).expect("a quorum at the cap still builds");
+    }
+
+    fn sample_transact_spl_payload(token_program: Option<[u8; 32]>) -> CoSignPayload {
+        CoSignPayload {
+            program_id: [1u8; 32],
+            authority: [2u8; 32],
+            bridge_vault: [3u8; 32],
+            blockhash: [4u8; 32],
+            quorum_validators: vec![[2u8; 32], [5u8; 32]],
+            params: SettlementParams::TransactSpl {
+                recipient_token_account: [6u8; 32],
+                mint: [7u8; 32],
+                token_program: token_program.unwrap_or_else(default_token_program),
+                nullifiers: [[8u8; 32], [9u8; 32]],
+                output_commitments: [[10u8; 32], [11u8; 32]],
+                root: [12u8; 32],
+                ext_amount: -500,
+                proof: vec![0u8; 256],
+            },
+        }
+    }
+
+    #[test]
+    fn transact_spl_payload_round_trips_token2022() {
+        let payload = sample_transact_spl_payload(Some(
+            super::super::instructions::SPL_TOKEN_2022_PROGRAM_ID.to_bytes(),
+        ));
+        let bytes = payload.to_bytes().expect("serialize");
+        let decoded = CoSignPayload::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn transact_spl_builds_correct_token2022_accounts() {
+        // #1752: When mint is owned by Token-2022, both the derived fee ATA
+        // and the transact_spl token_program account must use SPL_TOKEN_2022_PROGRAM_ID.
+        let token2022_bytes = super::super::instructions::SPL_TOKEN_2022_PROGRAM_ID.to_bytes();
+        let payload = sample_transact_spl_payload(Some(token2022_bytes));
+        let message = build_settlement_message(&payload).expect("build token2022 message");
+
+        let authority = Pubkey::new_from_array(payload.authority);
+        let mint = Pubkey::new_from_array([7u8; 32]);
+        let expected_fee_ata = super::super::instructions::derive_associated_token_address(
+            &authority,
+            &mint,
+            &super::super::instructions::SPL_TOKEN_2022_PROGRAM_ID,
+        );
+
+        let transact_ix = &message.instructions[1];
+        let compiled_fee_account = message.account_keys[transact_ix.accounts[6] as usize];
+        let compiled_token_program = message.account_keys[transact_ix.accounts[12] as usize];
+
+        assert_eq!(
+            compiled_fee_account, expected_fee_ata,
+            "fee ATA must be derived under Token-2022 program"
+        );
+        assert_eq!(
+            compiled_token_program,
+            super::super::instructions::SPL_TOKEN_2022_PROGRAM_ID,
+            "token_program account must be SPL_TOKEN_2022_PROGRAM_ID"
+        );
+    }
+
+    #[test]
+    fn transact_spl_backwards_compatible_deserialization() {
+        // Older payloads without the token_program field must deserialize cleanly
+        // and default to classic SPL_TOKEN_PROGRAM_ID.
+        let legacy_json = r#"{
+            "program_id": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+            "authority": [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],
+            "bridge_vault": [3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],
+            "blockhash": [4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],
+            "quorum_validators": [[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]],
+            "params": {
+                "TransactSpl": {
+                    "recipient_token_account": [6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6],
+                    "mint": [7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],
+                    "nullifiers": [
+                        [8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8],
+                        [9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9]
+                    ],
+                    "output_commitments": [
+                        [10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10],
+                        [11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11]
+                    ],
+                    "root": [12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12],
+                    "ext_amount": -500,
+                    "proof": []
+                }
+            }
+        }"#;
+        let decoded: CoSignPayload = serde_json::from_str(legacy_json).expect("deserialize legacy json");
+        if let SettlementParams::TransactSpl { token_program, .. } = decoded.params {
+            assert_eq!(
+                token_program,
+                super::super::instructions::SPL_TOKEN_PROGRAM_ID.to_bytes(),
+                "legacy payload must default to classic SPL token program"
+            );
+        } else {
+            panic!("expected TransactSpl variant");
+        }
     }
 }
