@@ -631,6 +631,11 @@ pub mod paraloom_program {
                 .ok_or(BridgeError::InvalidAmount)?;
             let payout = gross - fee;
 
+            bridge_state.total_withdrawn = bridge_state
+                .total_withdrawn
+                .checked_add(gross)
+                .ok_or(BridgeError::InvalidAmount)?;
+
             // Token accounts are independently rent-exempt, so unlike the native
             // vault there is no rent floor to reserve; the vault just needs the
             // gross balance.
