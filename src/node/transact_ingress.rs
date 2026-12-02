@@ -188,6 +188,14 @@ async fn submit_handler(
         ));
     }
 
+    // #805: the proof is an L2 suite-tagged envelope (`tag || body`). Validate
+    // the full envelope — suite tag and body length — before handing it to
+    // consensus, so a malformed proof is rejected with 400 instead of being
+    // relayed into the mesh as an accepted settlement.
+    if let Err(e) = crate::privacy::split_tagged_proof(&proof) {
+        return Err((StatusCode::BAD_REQUEST, format!("proof: {e}")));
+    }
+
     // The ciphertexts stay opaque to the node: it relays them and never opens
     // them. Validation is limited to what is invalid under every envelope
     // version — see `note_crypto::check_relayable`, which documents why an
@@ -354,6 +362,19 @@ mod tests {
         hex::encode(bytes)
     }
 
+    /// A well-formed L2 transact-proof envelope: suite tag + the suite's fixed
+    /// body length (`tag || body`). Real proofs come from `tag_proof`; tests must
+    /// build the same shape or the ingress's envelope validation (#805) rejects
+    /// them.
+    fn tagged_proof_hex(body_fill: u8) -> String {
+        let mut bytes = vec![crate::privacy::ProofSuite::Groth16Bn254TransactV3.tag()];
+        bytes.extend(std::iter::repeat_n(
+            body_fill,
+            crate::privacy::GROTH16_BN254_COMPRESSED_LEN,
+        ));
+        hex::encode(bytes)
+    }
+
     fn body_with_ext_amount(ext_amount: i64) -> String {
         format!(
             r#"{{"recipient":"{}","nullifiers":["{}","{}"],"output_commitments":["{}","{}"],"root":"{}","ext_amount":{},"proof":"{}","ciphertexts":["{}","{}"]}}"#,
@@ -364,7 +385,7 @@ mod tests {
             "44".repeat(32),
             "55".repeat(32),
             ext_amount,
-            "01".repeat(192),
+            tagged_proof_hex(0xab),
             v1_ciphertext_hex(0xab),
             v1_ciphertext_hex(0xcd)
         )
@@ -398,7 +419,14 @@ mod tests {
         assert_eq!(seen.output_commitments, [[0x33u8; 32], [0x44u8; 32]]);
         assert_eq!(seen.root, [0x55u8; 32]);
         assert_eq!(seen.ext_amount, 0);
-        assert_eq!(seen.proof, vec![0x01u8; 192]);
+        // The forwarded proof keeps the full L2 tagged envelope: suite tag
+        // plus the suite's 128-byte compressed body.
+        let mut expected_proof = vec![crate::privacy::ProofSuite::Groth16Bn254TransactV3.tag()];
+        expected_proof.extend(std::iter::repeat_n(
+            0xabu8,
+            crate::privacy::GROTH16_BN254_COMPRESSED_LEN,
+        ));
+        assert_eq!(seen.proof, expected_proof);
     }
 
     #[tokio::test]
@@ -433,7 +461,7 @@ mod tests {
             "33".repeat(32),
             "44".repeat(32),
             "55".repeat(32),
-            "01".repeat(192),
+            tagged_proof_hex(0xab),
             v1_ciphertext_hex(0xab),
             v1_ciphertext_hex(0xcd)
         );
@@ -454,6 +482,33 @@ mod tests {
             "55".repeat(32),
             "ab".repeat(88),
             "cd".repeat(88)
+        );
+        let resp = app.oneshot(post_json(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// #805: a proof envelope whose suite tag is unknown must be rejected at
+    /// the ingress with 400 — it must not be forwarded into consensus.
+    #[tokio::test]
+    async fn unknown_proof_suite_tag_is_400() {
+        let app = router(Arc::new(StubIngress { accept: true }), None);
+        // Tag byte 0x7f is not a known suite; body is the suite-length 128 bytes.
+        let bad_proof_hex = hex::encode(vec![
+            0x7fu8;
+            1 + crate::privacy::GROTH16_BN254_COMPRESSED_LEN
+        ]);
+        let body = format!(
+            r#"{{"recipient":"{}","nullifiers":["{}","{}"],"output_commitments":["{}","{}"],"root":"{}","ext_amount":{},"proof":"{}","ciphertexts":["{}","{}"]}}"#,
+            "66".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32),
+            "55".repeat(32),
+            0,
+            bad_proof_hex,
+            v1_ciphertext_hex(0xab),
+            v1_ciphertext_hex(0xcd)
         );
         let resp = app.oneshot(post_json(&body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -537,7 +592,21 @@ mod tests {
     #[tokio::test]
     async fn unknown_envelope_version_is_relayed() {
         let app = router(Arc::new(StubIngress { accept: true }), None);
-        let body = well_formed_body().replace(&v1_ciphertext_hex(0xab), "02");
+        // Build the body field-by-field (no substring replaces) so the unknown
+        // ciphertext version cannot collide with the proof envelope.
+        let body = format!(
+            r#"{{"recipient":"{}","nullifiers":["{}","{}"],"output_commitments":["{}","{}"],"root":"{}","ext_amount":{},"proof":"{}","ciphertexts":["{}","{}"]}}"#,
+            "66".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32),
+            "55".repeat(32),
+            0,
+            tagged_proof_hex(0xab),
+            "02",
+            v1_ciphertext_hex(0xcd)
+        );
         let resp = app.oneshot(post_json(&body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
@@ -546,7 +615,20 @@ mod tests {
     #[tokio::test]
     async fn malformed_v1_envelope_is_400() {
         let app = router(Arc::new(StubIngress { accept: true }), None);
-        let body = well_formed_body().replace(&v1_ciphertext_hex(0xab), "01");
+        // Tag 0x01 followed by a body shorter than the v1 minimum → malformed.
+        let body = format!(
+            r#"{{"recipient":"{}","nullifiers":["{}","{}"],"output_commitments":["{}","{}"],"root":"{}","ext_amount":{},"proof":"{}","ciphertexts":["{}","{}"]}}"#,
+            "66".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32),
+            "55".repeat(32),
+            0,
+            tagged_proof_hex(0xab),
+            "0101",
+            v1_ciphertext_hex(0xcd)
+        );
         let resp = app.oneshot(post_json(&body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
