@@ -81,6 +81,13 @@ impl SolanaBridge {
 
     /// Start bridge services
     pub async fn start(&mut self) -> Result<()> {
+        // Fail closed (#804): before advertising readiness, the bridge must
+        // prove that the deployed program is the version this binary was
+        // compiled against. An enabled node must refuse to start against an
+        // undeployed, uninitialized, or version-mismatched program instead of
+        // silently starting the listener against it.
+        self.program.verify_program_version().await?;
+
         log::info!("Starting Solana bridge event listener...");
         self.listener.start().await?;
 

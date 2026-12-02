@@ -101,3 +101,37 @@ async fn test_bridge_stats_update() {
     assert_eq!(stats.volume_deposited, 0);
     assert_eq!(stats.volume_withdrawn, 0);
 }
+
+#[tokio::test]
+async fn test_bridge_start_fails_closed_when_program_version_unverifiable() {
+    // Regression (#804): an enabled bridge must not report ready until the
+    // deployed program's BridgeState `program_version` has been verified
+    // against the binary's `EXPECTED_PROGRAM_VERSION`. Starting against an
+    // undeployed / uninitialized / version-mismatched program must fail closed
+    // instead of silently advertising readiness.
+    let config = BridgeConfig {
+        enabled: true,
+        solana_rpc_url: "http://127.0.0.1:1".to_string(),
+        program_id: "11111111111111111111111111111111".to_string(),
+        poll_interval_secs: 3600,
+        start_block: Some(0),
+        authority_keypair_path: None,
+        bridge_vault: None,
+        // Future-proof: any new field added to `BridgeConfig` picks up
+        // the default rather than failing this test build.
+        ..Default::default()
+    };
+
+    let pool = Arc::new(ShieldedPool::new());
+    let mut bridge = Bridge::new(config);
+    bridge
+        .init(pool)
+        .await
+        .expect("bridge init builds RPC clients only");
+
+    let started = bridge.start().await;
+    assert!(
+        started.is_err(),
+        "Bridge::start must fail closed when the program version cannot be verified"
+    );
+}
