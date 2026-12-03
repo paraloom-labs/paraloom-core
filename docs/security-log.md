@@ -9,6 +9,23 @@ risk, and entries after it say plainly what was and was not exposed.
 This is the log referenced by [`SECURITY.md`](../SECURITY.md). To report a new
 issue, email security@paraloom.network.
 
+## 2026-12
+
+- **Settlement submissions and the spent-nullifier check now run at `finalized`, not `confirmed`**
+  ([#1770](https://github.com/paraloom-labs/paraloom-core/issues/1770)).
+  The node confirmed co-signed settlement transactions and read the spent-nullifier
+  PDA at the shared client's `confirmed` commitment, while the deposit listener in
+  the same codebase deliberately enumerates at `finalized` — a `confirmed` slot is
+  not rooted and can be orphaned by a fork-choice switch. If a settlement landed in
+  a `confirmed` slot that was later orphaned, the node recorded the nullifiers as
+  spent off-chain and answered `AlreadySettled` forever, while on-chain the
+  nullifier PDAs were gone: a stuck withdrawal until a node restart or manual
+  intervention. The settlement path now confirms the submission and reads
+  `is_nullifier_spent` at `finalized`, the same treatment the deposit listener
+  already had — a few seconds of added settlement latency bought for reorg safety.
+  No funds were at risk: the funds never left, and the note is re-spendable once
+  the false spent-marking clears. Devnet, pre-mainnet.
+
 ## 2026-08
 
 - **The bridge decoder could not read `deposit_note_spl`, so nodes would have

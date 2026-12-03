@@ -147,6 +147,9 @@ impl Bridge {
 
     /// Submit a pre-assembled, co-signed settlement transaction (#260) — the
     /// multi-sig withdrawal the node gathered from the approving validators.
+    /// The submission is confirmed at `finalized` (#1770), not `confirmed`:
+    /// a settlement recorded on a `confirmed` slot that a fork-choice switch
+    /// later orphans is a settlement that never happened.
     pub async fn submit_signed_transaction(
         &self,
         transaction: &solana_sdk::transaction::Transaction,

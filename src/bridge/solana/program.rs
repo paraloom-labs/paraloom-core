@@ -7,6 +7,7 @@ use crate::bridge::{BridgeConfig, BridgeError, Result, SolanaAddress};
 use solana_account_decoder::UiAccountEncoding;
 use solana_client::rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig};
 use solana_client::rpc_filter::{Memcmp, RpcFilterType};
+use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::{pubkey::Pubkey, signature::Signature, transaction::Transaction};
 use solana_transaction_status::UiTransactionEncoding;
 use std::sync::Arc;
@@ -192,13 +193,28 @@ impl ProgramInterface {
     /// text belongs to the runtime rather than to this program, so classifying
     /// it by message means guessing at a string somebody else owns.
     ///
+    /// The PDA is read at `finalized` (#1770), not the shared client's
+    /// `confirmed` default: a `confirmed` slot is not rooted, so a nullifier
+    /// PDA seen at `confirmed` can be orphaned by a fork-choice switch — and
+    /// the caller records the nullifiers spent off-chain and answers
+    /// `AlreadySettled` on this answer, which would strand the withdrawal
+    /// until a restart. The same treatment the deposit listener already has:
+    /// state decisions read rooted state, a few seconds of latency bought for
+    /// reorg safety.
+    ///
     /// A `get_account` failure is reported as "not spent" rather than as an
     /// error: the caller uses this to decide whether a retry is pointless, and
     /// an unreachable RPC is exactly when a retry is worth attempting.
     pub async fn is_nullifier_spent(&self, nullifier: &[u8; 32]) -> bool {
         let (pda, _) = Pubkey::find_program_address(&[b"nullifier", nullifier], &self.program_id);
-        match self.rpc.get_account(&pda).await {
-            Ok(account) => account.owner == self.program_id,
+        match self
+            .rpc
+            .get_account_with_commitment(&pda, CommitmentConfig::finalized())
+            .await
+        {
+            Ok(Some(account)) => account.owner == self.program_id,
+            // No PDA at `finalized`: not spent (or not yet rooted).
+            Ok(None) => false,
             Err(_) => false,
         }
     }
@@ -217,8 +233,21 @@ impl ProgramInterface {
 
     /// Submit a transaction the caller already assembled and signed — the
     /// co-signed settlement multi-sig tx (#260) — and confirm it on-chain.
+    ///
+    /// Confirmation waits for `finalized` (#1770), not the shared client's
+    /// `confirmed` default: a settlement recorded on a `confirmed` slot that a
+    /// fork-choice switch later orphans is a settlement that never happened,
+    /// and the caller treats a returned signature as landed. Finality costs a
+    /// few seconds of settlement latency for reorg safety — the same trade the
+    /// deposit listener already makes.
     pub async fn submit_signed_transaction(&self, transaction: &Transaction) -> Result<String> {
-        let signature = self.rpc.send_and_confirm_transaction(transaction).await?;
+        let signature = self
+            .rpc
+            .send_and_confirm_transaction_with_commitment(
+                transaction,
+                CommitmentConfig::finalized(),
+            )
+            .await?;
         Ok(signature.to_string())
     }
 
@@ -481,5 +510,112 @@ mod tests {
     fn parse_program_version_rejects_empty_buffer() {
         let err = parse_program_version(&[]).expect_err("empty buffer");
         assert!(matches!(err, BridgeError::ConfigError(_)));
+    }
+
+    /// #1770 — the settlement path must read and confirm at `finalized`: a
+    /// `confirmed` slot is not rooted and can be orphaned by a fork-choice
+    /// switch, and the caller records the nullifiers spent and answers
+    /// `AlreadySettled` on this answer. These tests assert the commitment the
+    /// production code actually asked for, not just the value it returned — a
+    /// mock answering at `confirmed` would pass the boolean and still ship
+    /// the bug.
+    #[tokio::test]
+    async fn is_nullifier_spent_reads_the_pda_at_finalized() {
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account_with_commitment.lock().unwrap() = Some(Ok(Some(Account {
+            lamports: 1,
+            data: vec![],
+            // `program_with_mock` uses the system program id as the program
+            // id, so the PDA must be owned by it to count as spent.
+            owner: solana_sdk::system_program::ID,
+            executable: false,
+            rent_epoch: 0,
+        })));
+        let program = program_with_mock(Arc::clone(&mock));
+        assert!(program.is_nullifier_spent(&[7u8; 32]).await);
+        assert_eq!(
+            *mock.get_account_commitments.lock().unwrap(),
+            vec![solana_sdk::commitment_config::CommitmentConfig::finalized()],
+            "the nullifier read must ask at finalized, not the client's confirmed default"
+        );
+    }
+
+    /// No PDA at `finalized` means not spent — the account simply is not
+    /// there (yet) in rooted state, and the caller retries on that.
+    #[tokio::test]
+    async fn is_nullifier_spent_is_false_when_the_pda_is_absent_at_finalized() {
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account_with_commitment.lock().unwrap() = Some(Ok(None));
+        let program = program_with_mock(Arc::clone(&mock));
+        assert!(!program.is_nullifier_spent(&[7u8; 32]).await);
+        assert_eq!(
+            *mock.get_account_commitments.lock().unwrap(),
+            vec![solana_sdk::commitment_config::CommitmentConfig::finalized()]
+        );
+    }
+
+    /// A PDA owned by some other program is not this program's nullifier —
+    /// the account exists, but it is not a spent nullifier.
+    #[tokio::test]
+    async fn is_nullifier_spent_is_false_when_the_pda_belongs_to_another_program() {
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account_with_commitment.lock().unwrap() = Some(Ok(Some(Account {
+            lamports: 1,
+            data: vec![],
+            owner: Pubkey::new_unique(),
+            executable: false,
+            rent_epoch: 0,
+        })));
+        let program = program_with_mock(mock);
+        assert!(!program.is_nullifier_spent(&[7u8; 32]).await);
+    }
+
+    /// An RPC failure still reports "not spent" (the #703 contract): the
+    /// caller uses this to decide whether a retry is pointless, and an
+    /// unreachable RPC is exactly when a retry is worth attempting.
+    #[tokio::test]
+    async fn is_nullifier_spent_is_false_on_rpc_error() {
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account_with_commitment.lock().unwrap() =
+            Some(Err(BridgeError::SolanaRpc("rpc down".to_string())));
+        let program = program_with_mock(mock);
+        assert!(!program.is_nullifier_spent(&[7u8; 32]).await);
+    }
+
+    /// A settlement submission confirms at `finalized` and returns the
+    /// signature the RPC confirmed.
+    #[tokio::test]
+    async fn submit_signed_transaction_confirms_at_finalized() {
+        let mock = Arc::new(MockBridgeRpc::new());
+        let sig = Signature::new_unique();
+        *mock.next_send_and_confirm_with_commitment.lock().unwrap() = Some(Ok(sig));
+        let program = program_with_mock(Arc::clone(&mock));
+        assert_eq!(
+            program
+                .submit_signed_transaction(&Transaction::default())
+                .await
+                .unwrap(),
+            sig.to_string()
+        );
+        assert_eq!(
+            *mock.send_and_confirm_commitments.lock().unwrap(),
+            vec![solana_sdk::commitment_config::CommitmentConfig::finalized()],
+            "the settlement submission must confirm at finalized, not the client's confirmed default"
+        );
+    }
+
+    /// A failed send/confirm surfaces as an error — the caller must not
+    /// record a settlement on a submission the chain never confirmed.
+    #[tokio::test]
+    async fn submit_signed_transaction_propagates_a_failed_confirmation() {
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_send_and_confirm_with_commitment.lock().unwrap() = Some(Err(
+            BridgeError::SolanaRpc("not confirmed before blockhash expiry".to_string()),
+        ));
+        let program = program_with_mock(mock);
+        assert!(program
+            .submit_signed_transaction(&Transaction::default())
+            .await
+            .is_err());
     }
 }
