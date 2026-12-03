@@ -2526,7 +2526,11 @@ impl Node {
             Ok(_) => true,
             // Only ask the chain on failure, and only about the first
             // nullifier: the pair is spent atomically in one instruction, so
-            // either both PDAs exist or neither does.
+            // either both PDAs exist or neither does. The chain is asked at
+            // `finalized` (#1770): a `confirmed` nullifier PDA can be orphaned
+            // by a fork-choice switch, and recording it spent would strand
+            // the withdrawal as `AlreadySettled` while on-chain the PDAs
+            // are gone.
             Err(_) => {
                 bridge
                     .lock()

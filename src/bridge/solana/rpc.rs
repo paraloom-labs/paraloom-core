@@ -10,6 +10,7 @@ use solana_client::rpc_client::{GetConfirmedSignaturesForAddress2Config, RpcClie
 use solana_client::rpc_config::{RpcProgramAccountsConfig, RpcTransactionConfig};
 use solana_client::rpc_response::RpcConfirmedTransactionStatusWithSignature;
 use solana_sdk::account::Account;
+use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::hash::Hash;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
@@ -42,6 +43,20 @@ pub trait BridgeRpc: Send + Sync {
 
     async fn get_account(&self, pubkey: &Pubkey) -> Result<Account>;
 
+    /// Read an account at an explicit commitment. Returns `Ok(None)` when the
+    /// account does not exist at that commitment, unlike [`get_account`], which
+    /// reports a missing account as an error. State decisions — a settlement
+    /// landing or not — must read rooted state, so they ask at `finalized`
+    /// through this method instead of the client's `confirmed` default
+    /// (#1770).
+    ///
+    /// [`get_account`]: BridgeRpc::get_account
+    async fn get_account_with_commitment(
+        &self,
+        pubkey: &Pubkey,
+        commitment: CommitmentConfig,
+    ) -> Result<Option<Account>>;
+
     /// Enumerate program-owned accounts matching `config` (a `getProgramAccounts`
     /// call). Used by the validator-stake reconciler to read every on-chain
     /// `ValidatorAccount` in one request rather than polling per validator.
@@ -52,6 +67,20 @@ pub trait BridgeRpc: Send + Sync {
     ) -> Result<Vec<(Pubkey, Account)>>;
 
     async fn send_and_confirm_transaction(&self, tx: &Transaction) -> Result<Signature>;
+
+    /// Send a transaction and wait until it reaches `commitment`, mirroring
+    /// [`send_and_confirm_transaction`] but at the caller's commitment instead
+    /// of the client's default. Settlement submissions ask at `finalized`
+    /// (#1770): a `confirmed` slot is not rooted and can be orphaned by a
+    /// fork-choice switch, and a settlement recorded on an orphaned slot is a
+    /// settlement that never happened.
+    ///
+    /// [`send_and_confirm_transaction`]: BridgeRpc::send_and_confirm_transaction
+    async fn send_and_confirm_transaction_with_commitment(
+        &self,
+        tx: &Transaction,
+        commitment: CommitmentConfig,
+    ) -> Result<Signature>;
 
     async fn get_latest_blockhash(&self) -> Result<Hash>;
 
@@ -158,6 +187,23 @@ impl BridgeRpc for RealBridgeRpc {
         .await
     }
 
+    async fn get_account_with_commitment(
+        &self,
+        pubkey: &Pubkey,
+        commitment: CommitmentConfig,
+    ) -> Result<Option<Account>> {
+        let rpc = Arc::clone(&self.client);
+        let key = *pubkey;
+        blocking("getAccountWithCommitment", move || {
+            rpc_err(
+                "getAccountWithCommitment",
+                rpc.get_account_with_commitment(&key, commitment),
+            )
+            .map(|response| response.value)
+        })
+        .await
+    }
+
     async fn get_program_accounts(
         &self,
         program_id: &Pubkey,
@@ -185,6 +231,58 @@ impl BridgeRpc for RealBridgeRpc {
                     "sendAndConfirmTransaction",
                     rpc.send_and_confirm_transaction(&tx),
                 )
+            },
+        )
+        .await
+    }
+
+    async fn send_and_confirm_transaction_with_commitment(
+        &self,
+        tx: &Transaction,
+        commitment: CommitmentConfig,
+    ) -> Result<Signature> {
+        let rpc = Arc::clone(&self.client);
+        let tx = tx.clone();
+        blocking_timed(
+            "sendAndConfirmTransactionWithCommitment",
+            SEND_AND_CONFIRM_TIMEOUT,
+            move || {
+                // Send once, then poll the signature status at the requested
+                // commitment — the same loop `send_and_confirm_transaction`
+                // runs internally, but at the caller's commitment rather than
+                // the client's default (confirmed). The spinner variant would
+                // do this too, but it draws an indicatif progress bar to
+                // stderr on every call, which a daemon has no use for.
+                let sig = rpc_err("sendTransaction", rpc.send_transaction(&tx))?;
+                let blockhash = tx.message.recent_blockhash;
+                loop {
+                    match rpc_err(
+                        "getSignatureStatus",
+                        rpc.get_signature_status_with_commitment(&sig, commitment),
+                    )? {
+                        Some(Ok(())) => return Ok(sig),
+                        Some(Err(e)) => {
+                            return Err(BridgeError::SolanaRpc(format!(
+                                "sendAndConfirmTransaction: transaction {} failed on-chain: {}",
+                                sig, e
+                            )))
+                        }
+                        None => {
+                            if !rpc_err(
+                                "isBlockhashValid",
+                                rpc.is_blockhash_valid(&blockhash, CommitmentConfig::processed()),
+                            )? {
+                                return Err(BridgeError::SolanaRpc(format!(
+                                    "sendAndConfirmTransaction: transaction {} was not confirmed at {:?} before its blockhash expired",
+                                    sig, commitment
+                                )));
+                            }
+                            // Retry twice a second, matching the client's own
+                            // confirmation loop.
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                }
             },
         )
         .await

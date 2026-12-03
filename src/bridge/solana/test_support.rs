@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use solana_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
 use solana_client::rpc_response::RpcConfirmedTransactionStatusWithSignature;
 use solana_sdk::account::Account;
+use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::hash::Hash;
 use solana_sdk::message::MessageHeader;
 use solana_sdk::pubkey::Pubkey;
@@ -31,9 +32,17 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct MockBridgeRpc {
     pub next_get_account: Mutex<Option<Result<Account>>>,
+    pub next_get_account_with_commitment: Mutex<Option<Result<Option<Account>>>>,
     pub next_get_balance: Mutex<Option<Result<u64>>>,
     pub next_get_slot: Mutex<Option<Result<u64>>>,
     pub next_get_signatures: Mutex<Option<Result<Vec<RpcConfirmedTransactionStatusWithSignature>>>>,
+    /// Commitments the mock was asked to read accounts at, in call order —
+    /// lets a test assert the production code asked at `finalized` rather
+    /// than the shared client's `confirmed` default (#1770).
+    pub get_account_commitments: Mutex<Vec<CommitmentConfig>>,
+    /// Commitments the mock was asked to confirm transactions at, in call
+    /// order — same purpose as `get_account_commitments` (#1770).
+    pub send_and_confirm_commitments: Mutex<Vec<CommitmentConfig>>,
     /// Successive `getSignaturesForAddress` pages, consumed front-first. When
     /// non-empty this takes precedence over `next_get_signatures`, letting a
     /// test drive the pagination loop across multiple calls.
@@ -46,6 +55,7 @@ pub struct MockBridgeRpc {
     pub get_transactions: Mutex<HashMap<Signature, EncodedConfirmedTransactionWithStatusMeta>>,
     pub next_get_latest_blockhash: Mutex<Option<Result<Hash>>>,
     pub next_send_and_confirm: Mutex<Option<Result<Signature>>>,
+    pub next_send_and_confirm_with_commitment: Mutex<Option<Result<Signature>>>,
 }
 
 impl MockBridgeRpc {
@@ -188,6 +198,21 @@ impl BridgeRpc for MockBridgeRpc {
         take(&self.next_get_account, "get_account")
     }
 
+    async fn get_account_with_commitment(
+        &self,
+        _pubkey: &Pubkey,
+        commitment: CommitmentConfig,
+    ) -> Result<Option<Account>> {
+        self.get_account_commitments
+            .lock()
+            .unwrap()
+            .push(commitment);
+        take(
+            &self.next_get_account_with_commitment,
+            "get_account_with_commitment",
+        )
+    }
+
     async fn get_program_accounts(
         &self,
         _program_id: &Pubkey,
@@ -198,6 +223,21 @@ impl BridgeRpc for MockBridgeRpc {
 
     async fn send_and_confirm_transaction(&self, _tx: &Transaction) -> Result<Signature> {
         take(&self.next_send_and_confirm, "send_and_confirm_transaction")
+    }
+
+    async fn send_and_confirm_transaction_with_commitment(
+        &self,
+        _tx: &Transaction,
+        commitment: CommitmentConfig,
+    ) -> Result<Signature> {
+        self.send_and_confirm_commitments
+            .lock()
+            .unwrap()
+            .push(commitment);
+        take(
+            &self.next_send_and_confirm_with_commitment,
+            "send_and_confirm_transaction_with_commitment",
+        )
     }
 
     async fn get_latest_blockhash(&self) -> Result<Hash> {
