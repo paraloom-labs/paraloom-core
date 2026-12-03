@@ -2431,9 +2431,26 @@ impl Node {
                 }
             }
         }
-        let mut quorum_wallets = vec![leader.pubkey()];
-        quorum_wallets.extend(peers.iter().map(|(w, _)| *w));
-        let threshold = quorum_wallets.len();
+        // The on-chain quorum is stake-weighted, not a head count: the gathered
+        // signatures must carry `floor(2*eligible_stake/3)+1` summed stake for
+        // `verify_validator_quorum` to accept the settlement (#611 mirror).
+        // When no stake snapshot is available the round falls back to requiring
+        // every willing co-signer.
+        let quorum = match coordinator.cosign_stake_quorum().await {
+            Some((eligible_stake, stakes)) => {
+                let mut map = HashMap::new();
+                for (wallet, _) in &peers {
+                    if let Some(stake) = stakes.get(&wallet.to_string()) {
+                        map.insert(*wallet, *stake);
+                    }
+                }
+                cosign_round::CosignQuorum {
+                    stake_threshold: Some(eligible_stake.saturating_mul(2) / 3 + 1),
+                    stakes: map,
+                }
+            }
+            None => cosign_round::CosignQuorum::default(),
+        };
 
         // The on-chain program verifies the proof in its 256-byte alt_bn128
         // wire form; strip the L2 suite tag and convert the compressed body.
@@ -2482,10 +2499,9 @@ impl Node {
             blockhash,
             &request.request_id,
             SettlementKind::Transact,
-            params,
-            quorum_wallets,
+            &params,
             &peers,
-            threshold,
+            &quorum,
             |peer, request| {
                 let network = network.clone();
                 async move { network.send_cosign_request(peer, request).await.ok() }

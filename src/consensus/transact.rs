@@ -723,6 +723,32 @@ impl TransactVerificationCoordinator {
         );
     }
 
+    /// The stake-weighted quorum inputs for the leader-side co-sign round:
+    /// `(eligible_stake, wallet -> stake)`. `eligible_stake` is the on-chain
+    /// `ValidatorRegistry.total_active_stake` minus this node's own co-sign
+    /// wallet stake — the same denominator `stake_quorum_met` and the program's
+    /// `quorum::verify_validator_quorum` use — so the leader can require
+    /// `floor(2*eligible_stake/3)+1` summed co-signer stake instead of a head
+    /// count when gathering settlement signatures.
+    ///
+    /// Returns `None` when no on-chain snapshot is available (unconfigured node
+    /// or pre-first-snapshot), in which case the caller falls back to requiring
+    /// every willing co-signer.
+    pub async fn cosign_stake_quorum(&self) -> Option<(u64, HashMap<String, u64>)> {
+        let local = self.local_wallet.as_ref()?;
+        let registry_total = *self.onchain_registry_total.read().await;
+        if registry_total == 0 {
+            return None;
+        }
+        let stakes = self.onchain_stakes.read().await.clone();
+        let authority_stake = stakes.get(local).copied().unwrap_or(0);
+        let eligible_stake = registry_total.saturating_sub(authority_stake);
+        if eligible_stake == 0 {
+            return None;
+        }
+        Some((eligible_stake, stakes))
+    }
+
     /// Look up the Solana wallet pubkey a registered validator co-signs
     /// settlement with (#260), or `None` if unknown / not advertised.
     pub async fn validator_wallet(&self, node_id: &NodeId) -> Option<String> {
