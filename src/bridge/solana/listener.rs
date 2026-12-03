@@ -70,9 +70,39 @@ pub struct EventListener {
     /// appears in two consecutive batches before the cursor advances.
     seen_signatures: Arc<RwLock<HashSet<Signature>>>,
 
+    /// Cap-truncated signature-scan resume point (#1678), shared with the
+    /// poller. See [`PollerState::scan_resume`].
+    scan_resume: Arc<RwLock<Option<ScanResume>>>,
+
     /// Last slot number observed on a processed deposit. Reported via
     /// [`BridgeStats::last_block`] for operator visibility.
     last_processed_slot: Arc<RwLock<u64>>,
+}
+
+/// Resume point for a signature scan that hit [`MAX_SIGNATURE_PAGES`] (or
+/// could not paginate further) before reaching the bottom of the backlog
+/// (#1678). Persisted next to the cursor so a restart mid-catch-up resumes
+/// the tail scan instead of restarting from the chain tip.
+#[derive(Clone, Copy)]
+struct ScanResume {
+    /// `before` boundary: the next poll pages signatures *older* than this —
+    /// everything newer was already fetched (and marked seen) by the poll
+    /// that truncated.
+    before: Signature,
+    /// `until` boundary captured when the scan truncated, so the catch-up
+    /// walk stays bounded by the same cursor instead of drifting to the
+    /// chain tip. `None` only when the truncated walk itself was an
+    /// unbounded stale-cursor rescan.
+    until: Option<Signature>,
+}
+
+/// Result of [`EventListener::fetch_events`]: the decoded deposit events
+/// plus, when the page cap truncated the signature walk, the resume point
+/// the next poll must continue from. `None` means the walk reached the
+/// bottom (cursor, short page, or end of history) and the scan is complete.
+struct FetchOutcome {
+    events: Vec<DepositEvent>,
+    resume: Option<ScanResume>,
 }
 
 /// State shared with the spawned poller task. Grouping it keeps the
@@ -95,6 +125,11 @@ struct PollerState {
     /// Where to persist the scan cursor after each advance. `None` keeps the
     /// cursor in memory only (the default and what tests use).
     cursor_path: Option<PathBuf>,
+    /// Set while a cap-truncated signature scan is still catching up on the
+    /// pages it skipped (#1678). `Some` means the next `fetch_events` must
+    /// page older than `before`, bounded by `until`, before the cursor can
+    /// be considered fully caught up.
+    scan_resume: Arc<RwLock<Option<ScanResume>>>,
 }
 
 impl EventListener {
@@ -115,6 +150,7 @@ impl EventListener {
             running: Arc::new(RwLock::new(false)),
             last_signature: Arc::new(RwLock::new(None)),
             seen_signatures: Arc::new(RwLock::new(HashSet::new())),
+            scan_resume: Arc::new(RwLock::new(None)),
             last_processed_slot: Arc::new(RwLock::new(0)),
         }
     }
@@ -147,6 +183,16 @@ impl EventListener {
                     path.display()
                 );
             }
+            // A cap-truncated scan persists its resume point next to the
+            // cursor; pick it up so the tail is still scanned after restart.
+            if let Some(resume) = Self::load_resume(&Self::resume_path(path)).await {
+                *self.scan_resume.write().await = Some(resume);
+                log::info!(
+                    target: "paraloom::bridge::solana",
+                    "resumed cap-truncated deposit scan from {}",
+                    Self::resume_path(path).display()
+                );
+            }
         }
 
         let state = PollerState {
@@ -156,6 +202,7 @@ impl EventListener {
             stats: Arc::clone(&self.stats),
             last_signature: Arc::clone(&self.last_signature),
             seen_signatures: Arc::clone(&self.seen_signatures),
+            scan_resume: Arc::clone(&self.scan_resume),
             last_processed_slot: Arc::clone(&self.last_processed_slot),
             lag_warn_threshold_slots: self.config.event_lag_warn_threshold_slots,
             batch_limit: SIGNATURE_BATCH_LIMIT,
@@ -214,7 +261,19 @@ impl EventListener {
     /// of the RPC's history and can no longer serve as an `until` boundary.
     async fn clear_cursor(state: &PollerState) {
         *state.last_signature.write().await = None;
+        *state.scan_resume.write().await = None;
         if let Some(path) = &state.cursor_path {
+            let resume_path = Self::resume_path(path);
+            match tokio::fs::remove_file(&resume_path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!(
+                    target: "paraloom::bridge::solana",
+                    "failed to remove stale scan-resume file at {}: {}",
+                    resume_path.display(),
+                    e
+                ),
+            }
             match tokio::fs::remove_file(path).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -271,6 +330,89 @@ impl EventListener {
         }
     }
 
+    /// Sibling file holding the cap-truncated scan resume point (#1678),
+    /// derived from the cursor path so the two always live together.
+    fn resume_path(cursor_path: &Path) -> PathBuf {
+        cursor_path.with_extension("resume")
+    }
+
+    /// Read the persisted scan-resume point. A missing or unparsable file
+    /// yields `None`: the scan then restarts from the newest page, which is
+    /// the same recovery a missing cursor already performs.
+    async fn load_resume(path: &Path) -> Option<ScanResume> {
+        let raw = tokio::fs::read_to_string(path).await.ok()?;
+        let mut lines = raw.lines();
+        let before = lines.next()?.trim().parse::<Signature>().ok()?;
+        let until = match lines.next().map(str::trim) {
+            None | Some("") | Some("-") => None,
+            Some(s) => match s.parse::<Signature>() {
+                Ok(sig) => Some(sig),
+                Err(e) => {
+                    log::warn!(
+                        target: "paraloom::bridge::solana",
+                        "ignoring unparsable scan-resume boundary at {}: {}",
+                        path.display(),
+                        e
+                    );
+                    return None;
+                }
+            },
+        };
+        Some(ScanResume { before, until })
+    }
+
+    /// Record the scan-resume point in memory and, when a cursor path is
+    /// configured, mirror it to disk next to the cursor. `None` clears both
+    /// so a completed scan leaves nothing behind. Best-effort like
+    /// [`Self::persist_cursor`]: a write failure is logged, not fatal.
+    async fn store_scan_resume(state: &PollerState, resume: Option<ScanResume>) {
+        *state.scan_resume.write().await = resume;
+        let Some(cursor_path) = &state.cursor_path else {
+            return;
+        };
+        let path = Self::resume_path(cursor_path);
+        match resume {
+            Some(r) => {
+                let until = r
+                    .until
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                // `path` already ends in `.resume`; appending `.tmp` keeps the
+                // temp name distinct from the cursor's own `.tmp` sibling.
+                let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+                if let Err(e) =
+                    tokio::fs::write(&tmp, format!("{}\n{}", r.before, until)).await
+                {
+                    log::warn!(
+                        target: "paraloom::bridge::solana",
+                        "failed to write scan-resume file to {}: {}",
+                        tmp.display(),
+                        e
+                    );
+                    return;
+                }
+                if let Err(e) = tokio::fs::rename(&tmp, &path).await {
+                    log::warn!(
+                        target: "paraloom::bridge::solana",
+                        "failed to commit scan-resume file to {}: {}",
+                        path.display(),
+                        e
+                    );
+                }
+            }
+            None => match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!(
+                    target: "paraloom::bridge::solana",
+                    "failed to remove scan-resume file at {}: {}",
+                    path.display(),
+                    e
+                ),
+            },
+        }
+    }
+
     /// Decide how far the scan cursor may advance, given each processed
     /// deposit's `(signature, succeeded)` in the ascending order they were
     /// handled. The cursor may move up only through the unbroken run of
@@ -318,7 +460,12 @@ impl EventListener {
     /// process them into the pool. Returns the number of events processed.
     async fn poll_events(state: &PollerState) -> Result<usize> {
         let cursor = *state.last_signature.read().await;
-        let events = Self::fetch_events(state, cursor).await?;
+        // While a cap-truncated scan is catching up, every signature it can
+        // fetch is older than `last_signature`; the cursor must not move.
+        let resuming = state.scan_resume.read().await.is_some();
+        let fetch = Self::fetch_events(state, cursor).await?;
+        Self::store_scan_resume(state, fetch.resume).await;
+        let events = fetch.events;
 
         let mut processed = 0;
         let mut latest_slot: u64 = 0;
@@ -375,12 +522,18 @@ impl EventListener {
         }
 
         if let Some(sig) = cursor_advance {
-            *state.last_signature.write().await = Some(sig);
-            // Persist the advanced cursor so a restart resumes here. Best-effort:
-            // a write failure is logged but does not fail the poll — the
-            // in-memory cursor still drives this run.
-            if let Some(path) = &state.cursor_path {
-                Self::persist_cursor(path, &sig).await;
+            // A resume poll fetches only the skipped tail — all older than
+            // `last_signature` — so its newest success would regress the
+            // cursor and make the next poll re-walk already-seen signatures.
+            // The cursor already sits ahead of the whole catch-up window.
+            if !resuming {
+                *state.last_signature.write().await = Some(sig);
+                // Persist the advanced cursor so a restart resumes here.
+                // Best-effort: a write failure is logged but does not fail
+                // the poll — the in-memory cursor still drives this run.
+                if let Some(path) = &state.cursor_path {
+                    Self::persist_cursor(path, &sig).await;
+                }
             }
         }
         if latest_slot > 0 {
@@ -455,10 +608,13 @@ impl EventListener {
     /// Signatures already seen during this listener's lifetime are
     /// filtered out before the RPC fetch to avoid redundant
     /// `getTransaction` calls.
-    async fn fetch_events(
-        state: &PollerState,
-        cursor: Option<Signature>,
-    ) -> Result<Vec<DepositEvent>> {
+    ///
+    /// When a previous poll truncated at [`MAX_SIGNATURE_PAGES`], the walk
+    /// resumes at the persisted [`ScanResume`] point — paging older than
+    /// `before`, bounded by the `until` captured at truncation — so the
+    /// skipped tail is scanned instead of lost when the cursor advances
+    /// past it (#1678).
+    async fn fetch_events(state: &PollerState, cursor: Option<Signature>) -> Result<FetchOutcome> {
         // RPC calls go through the BridgeRpc trait — RealBridgeRpc
         // handles the spawn_blocking + ClientError mapping, mocks
         // return canned data directly.
@@ -472,8 +628,12 @@ impl EventListener {
         // dropped. On a cold start (`cursor == None`) there is no resume point,
         // so take only the newest page and begin scanning from now rather than
         // replaying the program's entire history.
+        // A pending resume point means this poll continues a scan that a
+        // previous poll truncated at the page cap: start paging just older
+        // than `before`, still bounded by the `until` captured then.
+        let resume = *state.scan_resume.read().await;
         let mut signatures = Vec::new();
-        let mut before: Option<Signature> = None;
+        let mut before: Option<Signature> = resume.map(|r| r.before);
         let mut pages = 0usize;
         // The cursor is the `until` boundary. If it ages out of the RPC's
         // queryable history (some providers retain devnet signatures only
@@ -482,7 +642,19 @@ impl EventListener {
         // stalls and stops indexing deposits. Detect that, drop the stale
         // cursor, and resume from the latest page (a cold start) so the listener
         // self-heals. `effective_cursor` may be reset to `None` mid-loop.
-        let mut effective_cursor = cursor;
+        // `resume.until` is authoritative — including `None`, which marks an
+        // unbounded stale-cursor rescan that must keep paging to the end of
+        // retained history rather than re-bounding at the advanced cursor.
+        let mut effective_cursor = resume.map(|r| r.until).unwrap_or(cursor);
+        // Set when the persisted cursor ages out mid-walk: the rescan then
+        // pages through ALL retained history rather than only the newest
+        // page, so deposits between the stale cursor and that page are not
+        // dropped (#1678).
+        let mut scan_to_end = false;
+        // Set when the walk stops before reaching the bottom — the page cap
+        // or an unpaginated oldest signature — leaving older signatures
+        // unscanned. The oldest fetched signature becomes the resume point.
+        let mut truncated = false;
         loop {
             let batch = match state
                 .rpc
@@ -518,6 +690,7 @@ impl EventListener {
                     before = None;
                     pages = 0;
                     signatures.clear();
+                    scan_to_end = true;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -540,26 +713,60 @@ impl EventListener {
                 break;
             }
             // Cold start: take only the newest page, do not walk all history.
-            if effective_cursor.is_none() {
+            // A stale-cursor rescan (`scan_to_end`) and an in-progress resume
+            // are the exceptions — both must page to the bottom or they drop
+            // deposits sitting between the cursor and the newest page.
+            if effective_cursor.is_none() && !scan_to_end && resume.is_none() {
                 break;
             }
             if pages >= MAX_SIGNATURE_PAGES {
                 log::warn!(
                     target: "paraloom::bridge::solana",
-                    "deposit listener hit the {}-page scan cap (~{} transactions) before reaching the cursor; deposits older than this window are skipped this poll",
+                    "deposit listener hit the {}-page scan cap (~{} transactions) before reaching the cursor; the tail is deferred to the next poll via the scan-resume point",
                     MAX_SIGNATURE_PAGES,
                     MAX_SIGNATURE_PAGES * state.batch_limit
                 );
+                truncated = true;
                 break;
             }
             match oldest {
                 Some(sig) => before = Some(sig),
-                None => break,
+                // The oldest signature cannot be parsed into a `before`
+                // boundary, so older pages are unreachable this poll —
+                // treat it like the cap and resume from the oldest
+                // parseable signature next poll.
+                None => {
+                    truncated = true;
+                    break;
+                }
             }
         }
 
+        // When the walk truncated before reaching the bottom, the signatures
+        // older than the fetched window are still unscanned. Record the
+        // oldest fetched signature as the resume point so the next poll
+        // continues there — bounded by the same `until` — instead of
+        // re-walking the same newest pages and truncating at the same place,
+        // which would let the cursor advance past deposits that were never
+        // fetched (#1678).
+        let resume_out = if truncated {
+            signatures
+                .iter()
+                .rev()
+                .find_map(|s| s.signature.parse::<Signature>().ok())
+                .map(|oldest| ScanResume {
+                    before: oldest,
+                    until: effective_cursor,
+                })
+        } else {
+            None
+        };
+
         if signatures.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FetchOutcome {
+                events: Vec::new(),
+                resume: resume_out,
+            });
         }
 
         // The RPC returns newest-first; we want to process in the order
@@ -640,7 +847,10 @@ impl EventListener {
             }
         }
 
-        Ok(events)
+        Ok(FetchOutcome {
+            events,
+            resume: resume_out,
+        })
     }
 
     /// Process a single deposit event
@@ -835,6 +1045,7 @@ mod tests {
             stats: Arc::new(RwLock::new(BridgeStats::default())),
             last_signature: Arc::new(RwLock::new(None)),
             seen_signatures: Arc::new(RwLock::new(HashSet::new())),
+            scan_resume: Arc::new(RwLock::new(None)),
             last_processed_slot: Arc::new(RwLock::new(0)),
             lag_warn_threshold_slots: 100,
             batch_limit: SIGNATURE_BATCH_LIMIT,
@@ -853,7 +1064,8 @@ mod tests {
         *mock.next_get_signatures.lock().unwrap() = Some(Ok(vec![]));
         let events = EventListener::fetch_events(&make_state(mock), None)
             .await
-            .unwrap();
+            .unwrap()
+            .events;
         assert!(events.is_empty());
     }
 
@@ -907,7 +1119,8 @@ mod tests {
 
         let events = EventListener::fetch_events(&state, Some(stale))
             .await
-            .expect("a stale cursor must self-heal, not propagate the error");
+            .expect("a stale cursor must self-heal, not propagate the error")
+            .events;
 
         assert_eq!(
             events.len(),
@@ -1452,7 +1665,7 @@ mod tests {
             }]));
         let state = make_state(mock);
         state.seen_signatures.write().await.insert(already_seen);
-        let events = EventListener::fetch_events(&state, None).await.unwrap();
+        let events = EventListener::fetch_events(&state, None).await.unwrap().events;
         assert!(events.is_empty());
     }
 
@@ -1479,7 +1692,8 @@ mod tests {
             }]));
         let events = EventListener::fetch_events(&make_state(mock), None)
             .await
-            .unwrap();
+            .unwrap()
+            .events;
         assert!(events.is_empty());
     }
 
@@ -1546,4 +1760,258 @@ mod tests {
         );
         assert_eq!(pool.commitment_count().await, 1);
     }
+    /// A `getSignaturesForAddress` page whose signatures all carry a chain
+    /// error is skipped before `getTransaction`, so it exercises the
+    /// pagination loop without needing transaction fixtures.
+    fn err_status(
+        sig: &Signature,
+        slot: u64,
+    ) -> solana_client::rpc_response::RpcConfirmedTransactionStatusWithSignature {
+        solana_client::rpc_response::RpcConfirmedTransactionStatusWithSignature {
+            signature: sig.to_string(),
+            slot,
+            err: Some(solana_sdk::transaction::TransactionError::AlreadyProcessed),
+            memo: None,
+            block_time: None,
+            confirmation_status: None,
+        }
+    }
+
+    /// When the backlog exceeds `MAX_SIGNATURE_PAGES` pages the walk must
+    /// not silently drop the tail: it returns a [`ScanResume`] pointing at
+    /// the oldest fetched signature so the next poll continues there,
+    /// bounded by the same `until` cursor (#1678).
+    #[tokio::test]
+    async fn fetch_events_page_cap_returns_a_resume_point() {
+        use crate::bridge::solana::test_support::MockBridgeRpc;
+
+        let cursor = Signature::new_unique();
+        let mock = Arc::new(MockBridgeRpc::new());
+        // MAX_SIGNATURE_PAGES full pages of `batch_limit` signatures, all
+        // chain-errored so no `getTransaction` fixture is needed. Page i
+        // holds sigs [2i, 2i+1] newest-first.
+        let sigs: Vec<Signature> = (0..2 * MAX_SIGNATURE_PAGES)
+            .map(|_| Signature::new_unique())
+            .collect();
+        {
+            let mut pages = mock.get_signatures_pages.lock().unwrap();
+            for chunk in sigs.chunks(2) {
+                pages.push_back(Ok(vec![
+                    err_status(&chunk[0], 100),
+                    err_status(&chunk[1], 99),
+                ]));
+            }
+        }
+
+        let mut state = make_state(mock);
+        state.batch_limit = 2;
+        *state.last_signature.write().await = Some(cursor);
+
+        let outcome = EventListener::fetch_events(&state, Some(cursor))
+            .await
+            .unwrap();
+
+        let resume = outcome
+            .resume
+            .expect("a cap-truncated walk must return a resume point, not drop the tail");
+        assert_eq!(
+            resume.before,
+            sigs[2 * MAX_SIGNATURE_PAGES - 1],
+            "resume.before must be the oldest fetched signature"
+        );
+        assert_eq!(resume.until, Some(cursor));
+    }
+
+    /// End-to-end: a poll that truncates at the page cap advances the cursor
+    /// only through the fetched window and records the resume point; the
+    /// next poll pages the skipped tail, processes every deposit exactly
+    /// once, clears the resume, and leaves `last_signature` ahead of the
+    /// whole window (#1678).
+    #[tokio::test]
+    async fn poll_events_cap_truncation_then_resume_scans_the_tail() {
+        use crate::bridge::solana::test_support::{synth_deposit_tx, MockBridgeRpc};
+        use solana_client::rpc_response::RpcConfirmedTransactionStatusWithSignature;
+
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let cursor = Signature::new_unique();
+        let mock = Arc::new(MockBridgeRpc::new());
+
+        // Window: MAX_SIGNATURE_PAGES full pages of 2 = 100 sigs, newest-first.
+        // Tail: one full page + one short page = 3 more sigs, consumed by the
+        // resume poll.
+        let window: Vec<Signature> = (0..2 * MAX_SIGNATURE_PAGES)
+            .map(|_| Signature::new_unique())
+            .collect();
+        let tail: Vec<Signature> = (0..3).map(|_| Signature::new_unique()).collect();
+        let status = |sig: &Signature, slot: u64| RpcConfirmedTransactionStatusWithSignature {
+            signature: sig.to_string(),
+            slot,
+            err: None,
+            memo: None,
+            block_time: None,
+            confirmation_status: None,
+        };
+        {
+            let mut pages = mock.get_signatures_pages.lock().unwrap();
+            for chunk in window.chunks(2) {
+                pages.push_back(Ok(vec![status(&chunk[0], 200), status(&chunk[1], 199)]));
+            }
+            pages.push_back(Ok(vec![status(&tail[0], 100), status(&tail[1], 99)]));
+            pages.push_back(Ok(vec![status(&tail[2], 98)]));
+        }
+        for (i, sig) in window.iter().chain(tail.iter()).enumerate() {
+            mock.get_transactions.lock().unwrap().insert(
+                *sig,
+                synth_deposit_tx(
+                    *sig,
+                    300 - i as u64,
+                    &program_id,
+                    &depositor,
+                    1_000,
+                    [9u8; 32],
+                    [11u8 + (i % 200) as u8; 32],
+                ),
+            );
+        }
+        *mock.next_get_slot.lock().unwrap() = Some(Ok(300));
+
+        let mut state = make_state(mock);
+        state.program_id = program_id;
+        state.batch_limit = 2;
+        *state.last_signature.write().await = Some(cursor);
+
+        let processed1 = EventListener::poll_events(&state).await.unwrap();
+        assert_eq!(processed1, 2 * MAX_SIGNATURE_PAGES);
+        assert_eq!(
+            state.pool.commitment_count().await,
+            2 * MAX_SIGNATURE_PAGES
+        );
+        assert_eq!(*state.last_signature.read().await, Some(window[0]));
+        {
+            let resume = state.scan_resume.read().await;
+            let resume = resume.expect("truncated poll must record a resume point");
+            assert_eq!(resume.before, window[2 * MAX_SIGNATURE_PAGES - 1]);
+            assert_eq!(resume.until, Some(cursor));
+        }
+
+        *mock.next_get_slot.lock().unwrap() = Some(Ok(301));
+        let processed2 = EventListener::poll_events(&state).await.unwrap();
+        assert_eq!(processed2, 3, "the resume poll must scan the skipped tail");
+        assert_eq!(
+            state.pool.commitment_count().await,
+            2 * MAX_SIGNATURE_PAGES + 3,
+            "every deposit across the truncated window and its tail must be credited once"
+        );
+        assert!(state.scan_resume.read().await.is_none());
+        assert_eq!(
+            *state.last_signature.read().await,
+            Some(window[0]),
+            "the cursor must not regress into the catch-up window"
+        );
+    }
+
+    /// When the persisted cursor ages out, the rescan must page through ALL
+    /// retained history — not just the newest page — or deposits sitting
+    /// between the stale cursor and that page are dropped for good (#1678).
+    #[tokio::test]
+    async fn fetch_events_stale_cursor_rescan_covers_all_retained_history() {
+        use crate::bridge::solana::test_support::{synth_deposit_tx, MockBridgeRpc};
+        use solana_client::rpc_response::RpcConfirmedTransactionStatusWithSignature;
+
+        let stale = Signature::new_unique();
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let mock = Arc::new(MockBridgeRpc::new());
+        let sigs: Vec<Signature> = (0..5).map(|_| Signature::new_unique()).collect();
+        let status = |sig: &Signature, slot: u64| RpcConfirmedTransactionStatusWithSignature {
+            signature: sig.to_string(),
+            slot,
+            err: None,
+            memo: None,
+            block_time: None,
+            confirmation_status: None,
+        };
+        {
+            let mut pages = mock.get_signatures_pages.lock().unwrap();
+            pages.push_back(Err(BridgeError::SolanaRpc(format!(
+                "getSignaturesForAddress: RPC response error -32020: Transaction {stale} not found"
+            ))));
+            // Post-reset rescan: two full pages then a short page.
+            pages.push_back(Ok(vec![status(&sigs[0], 9), status(&sigs[1], 8)]));
+            pages.push_back(Ok(vec![status(&sigs[2], 7), status(&sigs[3], 6)]));
+            pages.push_back(Ok(vec![status(&sigs[4], 5)]));
+        }
+        for (i, sig) in sigs.iter().enumerate() {
+            mock.get_transactions.lock().unwrap().insert(
+                *sig,
+                synth_deposit_tx(
+                    *sig,
+                    10 - i as u64,
+                    &program_id,
+                    &depositor,
+                    1_000,
+                    [9u8; 32],
+                    [11u8 + i as u8; 32],
+                ),
+            );
+        }
+
+        let mut state = make_state(mock);
+        state.program_id = program_id;
+        state.batch_limit = 2;
+        *state.last_signature.write().await = Some(stale);
+
+        let outcome = EventListener::fetch_events(&state, Some(stale))
+            .await
+            .expect("a stale cursor must self-heal, not propagate the error");
+
+        assert_eq!(
+            outcome.events.len(),
+            5,
+            "the rescan must cover every retained page, not just the newest one"
+        );
+        assert!(outcome.resume.is_none());
+    }
+
+    /// The resume point persists next to the cursor so a restart mid-catch-up
+    /// resumes the tail scan rather than restarting from the chain tip.
+    #[tokio::test]
+    async fn scan_resume_persists_and_reloads_next_to_the_cursor() {
+        use crate::bridge::solana::test_support::MockBridgeRpc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_path = dir.path().join("bridge_cursor");
+        let before = Signature::new_unique();
+        let until = Signature::new_unique();
+        let mut state = make_state(Arc::new(MockBridgeRpc::new()));
+        state.cursor_path = Some(cursor_path.clone());
+
+        EventListener::store_scan_resume(
+            &state,
+            Some(ScanResume {
+                before,
+                until: Some(until),
+            }),
+        )
+        .await;
+        let resume_path = EventListener::resume_path(&cursor_path);
+        let loaded = EventListener::load_resume(&resume_path)
+            .await
+            .expect("a stored resume point must reload");
+        assert_eq!(loaded.before, before);
+        assert_eq!(loaded.until, Some(until));
+
+        // An unbounded resume (stale-cursor rescan truncation) round-trips too.
+        EventListener::store_scan_resume(&state, Some(ScanResume { before, until: None })).await;
+        let loaded = EventListener::load_resume(&resume_path)
+            .await
+            .expect("an unbounded resume point must reload");
+        assert_eq!(loaded.until, None);
+
+        // Completing the scan clears the file.
+        EventListener::store_scan_resume(&state, None).await;
+        assert!(EventListener::load_resume(&resume_path).await.is_none());
+    }
+
 }
