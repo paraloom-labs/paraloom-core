@@ -325,6 +325,8 @@ async fn claim_rewards_drains_pending_and_accumulates_earnings() {
                 validator_registry: registry_pda,
                 authority: upgrade_authority.pubkey(),
                 system_program: solana_sdk::system_program::ID,
+                // Withdrawal (`ext_amount < 0`): no deposit funder.
+                depositor: None,
             }
             .to_account_metas(None);
             // Quorum co-signer (#260): an INDEPENDENT registered validator,

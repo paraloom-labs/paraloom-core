@@ -192,6 +192,15 @@ pub mod paraloom_program {
     /// Deposit SOL and append the resulting note commitment to the on-chain
     /// tree (circuit v3, #350).
     ///
+    /// Deprecated for new deposits (#1774): the note opening (`pubkey`,
+    /// `blinding`) travels in cleartext instruction data, so anyone reading
+    /// the transaction learns the shielded owner of every deposit — including
+    /// the private-swap re-shield, whose "fresh unlinkable" address is linked
+    /// straight back to the user's shielded identity. New deposits should go
+    /// through [`transact`] with `ext_amount > 0`, which publishes only the
+    /// two output commitments. Kept for compatibility until the wallet and
+    /// relayer migrate off it; do not build new deposit flows on this.
+    ///
     /// The v3 deposit: moves `amount` into the vault and appends the note
     /// commitment — computed on-chain as `Poseidon(4)([amount, pubkey, blinding,
     /// asset])` — to the program-owned Merkle tree. Computing the commitment
@@ -286,8 +295,13 @@ pub mod paraloom_program {
     ///
     /// `ext_amount` is the signed external flow: `< 0` withdraws `|ext_amount|`
     /// from the vault to `recipient` (minus the validator fee), `== 0` is a
-    /// pure shielded transfer that moves no external funds. Deposits keep using
-    /// `deposit_note`, so `ext_amount > 0` is rejected here.
+    /// pure shielded transfer that moves no external funds, `> 0` is a private
+    /// deposit (#1774): the `depositor` signer pays `ext_amount` into the vault
+    /// and the proof's two output commitments are the only public trace of the
+    /// new notes — the note opening (`pubkey`, `blinding`) never leaves the
+    /// depositor, unlike `deposit_note`, which publishes it in cleartext
+    /// instruction data. The circuit already supports this (two zero-amount
+    /// dummy inputs, `public_amount = +deposit`); the program just refused it.
     ///
     /// Settlement is quorum-gated exactly like `withdraw` (#260): the signer
     /// must be a registered validator and a supermajority of validators must
@@ -307,9 +321,16 @@ pub mod paraloom_program {
         require!(!proof.is_empty(), BridgeError::InvalidProof);
         require!(proof.len() <= MAX_PROOF_LEN, BridgeError::ProofTooLarge);
 
-        // Deposits are public and go through `deposit_note`; `transact` only
-        // spends existing notes (withdraw or internal transfer).
-        require!(ext_amount <= 0, BridgeError::InvalidAmount);
+        // A deposit (`ext_amount > 0`) needs its funder: the `depositor`
+        // signer pays `ext_amount` into the vault (leg below). Withdrawals
+        // and pure transfers need no funder, so the account stays optional
+        // and existing callers pass nothing (#1774).
+        if ext_amount > 0 {
+            require!(
+                ctx.accounts.depositor.is_some(),
+                BridgeError::InvalidAmount
+            );
+        }
 
         // Both nullifiers must be canonical field elements and distinct. The
         // circuit already enforces distinctness, and the two nullifier PDAs
@@ -471,6 +492,53 @@ pub mod paraloom_program {
                 .total_withdrawn
                 .checked_add(gross)
                 .ok_or(BridgeError::InvalidAmount)?;
+        } else if ext_amount > 0 {
+            // Private deposit (#1774): move `ext_amount` lamports from the
+            // `depositor` signer into the vault. The proof already binds
+            // `public_amount` (= `ext_amount`, `sumOut - sumIn` over two
+            // zero-amount dummy inputs), so the deposited value can never
+            // exceed what the depositor paid in, and the note opening stays
+            // off-chain: only the two output commitments are public. No
+            // validator fee on the way in, mirroring `deposit_note`.
+            let deposit = ext_amount as u64;
+            let depositor = ctx
+                .accounts
+                .depositor
+                .as_ref()
+                .ok_or(BridgeError::InvalidAmount)?;
+
+            // TVL cap, exactly like `deposit_note`: refuse any deposit that
+            // would push the vault's *current* balance past `deposit_cap`.
+            let projected_vault_balance = ctx
+                .accounts
+                .bridge_vault
+                .lamports()
+                .checked_add(deposit)
+                .ok_or(BridgeError::InvalidAmount)?;
+            require!(
+                projected_vault_balance <= bridge_state.deposit_cap,
+                BridgeError::DepositCapExceeded
+            );
+
+            let transfer_ix = anchor_lang::solana_program::system_instruction::transfer(
+                &depositor.key(),
+                &ctx.accounts.bridge_vault.key(),
+                deposit,
+            );
+            anchor_lang::solana_program::program::invoke(
+                &transfer_ix,
+                &[
+                    depositor.to_account_info(),
+                    ctx.accounts.bridge_vault.to_account_info(),
+                    ctx.accounts.system_program.to_account_info(),
+                ],
+            )?;
+
+            bridge_state.total_deposited = bridge_state
+                .total_deposited
+                .checked_add(deposit)
+                .ok_or(BridgeError::InvalidAmount)?;
+            bridge_state.deposit_count = bridge_state.deposit_count.saturating_add(1);
         }
 
         // Every settled transact is one verified task; keep the pair
@@ -510,7 +578,11 @@ pub mod paraloom_program {
 
     /// SPL analogue of [`transact`] (#779): spend two shielded-token notes and,
     /// on a withdraw (`ext_amount < 0`), pay `mint` out of that mint's
-    /// `asset_vault` instead of lamports out of `bridge_vault`.
+    /// `asset_vault` instead of lamports out of `bridge_vault`. On a deposit
+    /// (`ext_amount > 0`, #1774) it is the private analogue of
+    /// [`deposit_note_spl`]: the `depositor` pays `ext_amount` of `mint` from
+    /// its token account into the `asset_vault`, and only the two output
+    /// commitments are public — the note opening never leaves the depositor.
     ///
     /// Kept as a separate instruction rather than a branch inside `transact` so
     /// the live native money path is byte-for-byte unchanged. Everything that
@@ -536,9 +608,18 @@ pub mod paraloom_program {
         require!(!proof.is_empty(), BridgeError::InvalidProof);
         require!(proof.len() <= MAX_PROOF_LEN, BridgeError::ProofTooLarge);
 
-        // Deposits are public and go through `deposit_note_spl`; `transact_spl`
-        // only spends existing notes (withdraw or internal transfer).
-        require!(ext_amount <= 0, BridgeError::InvalidAmount);
+        // A deposit (`ext_amount > 0`) needs its funder and the per-asset
+        // config for the cap: the `depositor` signer, its token account, and
+        // `asset_config` (leg below). Withdrawals and pure transfers need
+        // none of them, so all three stay optional (#1774).
+        if ext_amount > 0 {
+            require!(
+                ctx.accounts.depositor.is_some()
+                    && ctx.accounts.depositor_token_account.is_some()
+                    && ctx.accounts.asset_config.is_some(),
+                BridgeError::InvalidAmount
+            );
+        }
 
         require_canonical_nullifier(&nullifiers[0])?;
         require_canonical_nullifier(&nullifiers[1])?;
@@ -679,6 +760,84 @@ pub mod paraloom_program {
                     ctx.accounts.mint.decimals,
                 )?;
             }
+        } else if ext_amount > 0 {
+            // Private SPL deposit (#1774): mirror `deposit_note_spl` — move
+            // `ext_amount` of `mint` from the `depositor`'s token account into
+            // the `asset_vault`, under the same per-asset cap and
+            // fee-on-transfer guard, but with the note opening kept off-chain
+            // (only the two output commitments are public). No validator fee
+            // on the way in, mirroring `deposit_note_spl`.
+            let deposit = ext_amount as u64;
+            let config = ctx
+                .accounts
+                .asset_config
+                .as_mut()
+                .ok_or(BridgeError::InvalidAmount)?;
+            let depositor = ctx
+                .accounts
+                .depositor
+                .as_ref()
+                .ok_or(BridgeError::InvalidAmount)?;
+            let depositor_token_account = ctx
+                .accounts
+                .depositor_token_account
+                .as_ref()
+                .ok_or(BridgeError::InvalidAmount)?;
+            // The token account is unconstrained in the struct (Anchor cannot
+            // constrain one optional account against another), so pin it here:
+            // it must hold this mint and belong to the depositing signer.
+            require!(
+                depositor_token_account.mint == ctx.accounts.mint.key(),
+                BridgeError::InvalidAmount
+            );
+            require!(
+                depositor_token_account.owner == depositor.key(),
+                BridgeError::InvalidAmount
+            );
+
+            // Per-asset TVL cap, exactly like `deposit_note_spl`.
+            let projected_vault_balance = ctx
+                .accounts
+                .asset_vault
+                .amount
+                .checked_add(deposit)
+                .ok_or(BridgeError::InvalidAmount)?;
+            require!(
+                projected_vault_balance <= config.deposit_cap,
+                BridgeError::DepositCapExceeded
+            );
+
+            let balance_before = ctx.accounts.asset_vault.amount;
+            token_interface::transfer_checked(
+                CpiContext::new(
+                    ctx.accounts.token_program.to_account_info(),
+                    TransferChecked {
+                        from: depositor_token_account.to_account_info(),
+                        mint: ctx.accounts.mint.to_account_info(),
+                        to: ctx.accounts.asset_vault.to_account_info(),
+                        authority: depositor.to_account_info(),
+                    },
+                ),
+                deposit,
+                ctx.accounts.mint.decimals,
+            )?;
+
+            // Reject fee-on-transfer mints, exactly like `deposit_note_spl`:
+            // the vault must have received exactly `deposit`.
+            ctx.accounts.asset_vault.reload()?;
+            let realized = ctx
+                .accounts
+                .asset_vault
+                .amount
+                .checked_sub(balance_before)
+                .ok_or(BridgeError::InvalidAmount)?;
+            require!(realized == deposit, BridgeError::InvalidAmount);
+
+            config.total_deposited = config
+                .total_deposited
+                .checked_add(deposit)
+                .ok_or(BridgeError::InvalidAmount)?;
+            config.deposit_count = config.deposit_count.saturating_add(1);
         }
 
         validator_account.total_tasks_verified =
@@ -1297,6 +1456,13 @@ pub mod paraloom_program {
     /// mint's `asset_vault` and appends a commitment whose `asset` field is the
     /// mint bytes (not the all-zero native asset), so the note is spendable by
     /// the same asset-aware `transact` circuit.
+    ///
+    /// Deprecated for new deposits (#1774), same reason as [`deposit_note`]:
+    /// the note opening (`pubkey`, `blinding`) travels in cleartext
+    /// instruction data. New SPL deposits should go through
+    /// [`transact_spl`] with `ext_amount > 0`, which publishes only the two
+    /// output commitments. Kept for compatibility until the wallet and
+    /// relayer migrate off it; do not build new deposit flows on this.
     ///
     /// Fail-closed like the native path: refuses when the bridge is paused and
     /// when the deposit would push the vault's live token balance past this
@@ -1951,6 +2117,25 @@ pub struct TransactSpl<'info> {
 
     pub token_program: Interface<'info, TokenInterface>,
     pub system_program: Program<'info, System>,
+
+    /// Per-asset config for a private SPL deposit (`ext_amount > 0`, #1774):
+    /// the deposit cap and the deposit accounting live here. Optional so
+    /// withdrawals and pure transfers keep their existing account list.
+    #[account(mut, seeds = [b"asset_config", mint.key().as_ref()], bump = asset_config.bump)]
+    pub asset_config: Option<Account<'info, AssetConfig>>,
+
+    /// Funder of a private SPL deposit (`ext_amount > 0`, #1774). Optional;
+    /// see `asset_config`. `mut`: the deposit leg debits this account via
+    /// its token account (see the `mut` note on `Transact::depositor`).
+    #[account(mut)]
+    pub depositor: Option<Signer<'info>>,
+
+    /// Token account a private SPL deposit is funded from (`ext_amount > 0`,
+    /// #1774). Mint + owner are validated in the handler: Anchor cannot
+    /// constrain one optional account against another. Optional; see
+    /// `asset_config`. `mut`: the deposit leg debits this account.
+    #[account(mut)]
+    pub depositor_token_account: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
 }
 
 #[derive(Accounts)]
@@ -2030,6 +2215,17 @@ pub struct Transact<'info> {
     pub authority: Signer<'info>,
 
     pub system_program: Program<'info, System>,
+
+    /// Funder of a private deposit (`ext_amount > 0`, #1774). Optional so
+    /// withdrawals and pure transfers — which need no funder — keep their
+    /// existing account list: pass `None` there, `Some(depositor)` for a
+    /// deposit. Must be last: Anchor optional accounts are only valid at the
+    /// end of the struct. `mut`: the deposit leg debits this account, so it
+    /// must arrive writable — Anchor marks optional accounts readonly unless
+    /// `mut` is set, and the system-transfer CPI would otherwise fail with
+    /// a privilege-escalation error.
+    #[account(mut)]
+    pub depositor: Option<Signer<'info>>,
 }
 
 #[derive(Accounts)]
