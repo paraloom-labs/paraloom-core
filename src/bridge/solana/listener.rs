@@ -1876,7 +1876,7 @@ mod tests {
         }
         *mock.next_get_slot.lock().unwrap() = Some(Ok(300));
 
-        let mut state = make_state(mock);
+        let mut state = make_state(mock.clone());
         state.program_id = program_id;
         state.batch_limit = 2;
         *state.last_signature.write().await = Some(cursor);
