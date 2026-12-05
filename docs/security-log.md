@@ -9,6 +9,33 @@ risk, and entries after it say plainly what was and was not exposed.
 This is the log referenced by [`SECURITY.md`](../SECURITY.md). To report a new
 issue, email security@paraloom.network.
 
+## 2026-12
+
+- **Field-serialization doc comment contradicted the implementation; Poseidon
+  width-3 domain-tag gap; dead withdrawal accounting** (external bug-bounty
+  report, KingAji30).
+  [#1786](https://github.com/paraloom-labs/paraloom-core/issues/1786). Three
+  low-severity consistency findings, pinned against commit `468ffaa`. Finding 1
+  was live at HEAD: `field_to_bytes` documented big-endian output while arkworks
+  `serialize_compressed` is little-endian, so any future external consumer
+  following the doc comment would have mis-parsed every field element. Fixed by
+  correcting the comment to little-endian (the emitted bytes are unchanged) with
+  a test pinning the layout on `Fr(1)`. Finding 3 was already fixed at HEAD for
+  the native path — `transact` increments `bridge_state.total_withdrawn` with a
+  checked add (#823) — but `transact_spl` still updates no withdrawal aggregate:
+  the per-asset `AssetConfig` carries `total_deposited` only, and adding a field
+  would break the byte layout of already-deployed configs, so that arm is a
+  follow-up needing a layout migration, not a drive-by. Finding 2 (the spend
+  signature and nullifier share Poseidon width-3 with no absorbed domain tag) is
+  real but not changed here, deliberately: absorbing a tag changes the circuit's
+  R1CS, which voids the finalized phase-2 ceremony whose verifying key is cut
+  into the deployed program — a new tag needs the whole contribution chain +
+  beacon rerun, a devnet redeploy and a pool reset, since nullifiers would
+  change. A regression test pins the property that keeps the current
+  construction safe (the two families never coincide for a real note, because
+  the nullifier folds in the signature), and the module docs record why tags
+  must land with the next scheduled circuit revision.
+
 ## 2026-08
 
 - **The bridge decoder could not read `deposit_note_spl`, so nodes would have
