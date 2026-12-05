@@ -27,6 +27,19 @@
 //! The capacity element (`state[0]`) is the fixed `0` circomlib uses
 //! (`new_circom`), which the syscall also assumes.
 //!
+//! Explicit per-family domain tags for the two width-3 hashes (an absorbed
+//! `TAG_SIGNATURE` / `TAG_NULLIFIER` first input, as the v2 sponge scheme in
+//! [`super::poseidon::domain`] does) are the intended hardening, but they
+//! cannot land as a drive-by fix: absorbing a tag changes the circuit's R1CS,
+//! which voids the finalized phase-2 ceremony (see `r1cs_shape` in
+//! `circuits.rs` and `ceremony/transact/README.md` — the deployed program's
+//! verifying key is cut from that ceremony, and a new one needs the whole
+//! contribution chain + beacon rerun plus a devnet redeploy and pool reset,
+//! since nullifiers would change). Tags therefore land with the next
+//! scheduled circuit revision, not here. Until then the operative property —
+//! the two families never coincide for a real note — is pinned by
+//! `v3_signature_and_nullifier_distinct_per_note` below (paraloom-core#1786).
+//!
 //! The three-way parity — gadget == host == syscall — is what makes the
 //! on-chain-tree architecture safe to adopt. Gadget==host is enforced by the
 //! tests here; host==syscall is anchored by the canonical circomlib
@@ -308,6 +321,46 @@ mod tests {
             assert_eq!(m, mv.value().unwrap(), "merkle");
 
             assert!(cs.is_satisfied().unwrap());
+        }
+    }
+
+    /// The two width-3 families never coincide for a real note (paraloom-core
+    /// #1786, Finding 2).
+    ///
+    /// `v3_signature` and `v3_nullifier` are the *same* width-3 permutation
+    /// applied to different input tuples — called with one identical triple
+    /// they return the same digest, so the separation is purely positional,
+    /// not an absorbed tag. This test pins the operative property that keeps
+    /// that safe today: for a real note the tuples can never line up, because
+    /// the nullifier folds in the signature itself (`[commitment, leaf_index,
+    /// signature]` vs the signature's `[privkey, commitment, leaf_index]`),
+    /// so the two digests differ. If a future refactor ever made the two
+    /// families the same function of the same inputs, this fails loudly.
+    /// Explicit absorbed tags are the real fix but need a circuit revision +
+    /// ceremony rerun (see the module docs); this test is the guard until then.
+    #[test]
+    fn v3_signature_and_nullifier_distinct_per_note() {
+        let mut rng = StdRng::seed_from_u64(0x1786);
+        for _ in 0..16 {
+            let sk = Fr::from(rng.gen::<u64>());
+            let amt = Fr::from(rng.gen::<u64>());
+            let bl = Fr::from(rng.gen::<u64>());
+            let asset = Fr::from(rng.gen::<u64>());
+            let idx = Fr::from(rng.gen::<u32>() as u64);
+
+            let pk = v3_pubkey(sk);
+            let c = v3_commit(amt, pk, bl, asset);
+            let s = v3_signature(sk, c, idx);
+            let n = v3_nullifier(c, idx, s);
+
+            // The nullifier is derived from the signature, so the two
+            // width-3 digests of one note can never be equal (that would
+            // need `signature == leaf_index` and `privkey == commitment`
+            // simultaneously — a preimage, not a layout accident).
+            assert_ne!(s, n, "signature and nullifier coincided for one note");
+            // ... and the nullifier is not just the signature re-hashed
+            // under a different name: it binds the signature value.
+            assert_ne!(n, v3_signature(sk, c, s), "nullifier ignores signature");
         }
     }
 

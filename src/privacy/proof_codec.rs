@@ -40,7 +40,18 @@ pub fn deserialize_vk(bytes: &[u8]) -> Result<Groth16VerifyingKey> {
         .map_err(|e| crate::privacy::PrivacyError::SerializationError(e.to_string()))
 }
 
-/// Convert field element to bytes (32 bytes, big-endian)
+/// Convert field element to bytes (32 bytes, little-endian).
+///
+/// arkworks `serialize_compressed` for `Fr` is little-endian, and the bytes
+/// are returned exactly as serialized (byte 0 is the least-significant byte),
+/// so they round-trip through [`bytes_to_field`] (`deserialize_compressed`,
+/// also little-endian). An earlier revision of this comment claimed
+/// big-endian; that was wrong — no internal consumer parses these bytes as
+/// big-endian today, but any future external consumer following the old
+/// comment would have mis-parsed every field element (paraloom-core#1786,
+/// Finding 1). The copy is left-aligned (low bytes first) to match: the
+/// previous right-aligned copy only looked big-endian, and for a 32-byte
+/// `Fr` it was a no-op, so the emitted bytes are unchanged by this fix.
 pub fn field_to_bytes(field: &Fr) -> [u8; 32] {
     let mut bytes = [0u8; 32];
     let mut buf = Vec::new();
@@ -49,7 +60,7 @@ pub fn field_to_bytes(field: &Fr) -> [u8; 32] {
         .expect("Field serialization failed");
 
     let len = buf.len().min(32);
-    bytes[32 - len..].copy_from_slice(&buf[..len]);
+    bytes[..len].copy_from_slice(&buf[..len]);
     bytes
 }
 
@@ -164,6 +175,27 @@ mod tests {
         let recovered = bytes_to_field(&bytes).unwrap();
 
         assert_eq!(field, recovered);
+    }
+
+    /// `field_to_bytes` is little-endian (paraloom-core#1786, Finding 1):
+    /// the doc comment used to claim big-endian while arkworks
+    /// `serialize_compressed` emits little-endian. Pin the layout with a
+    /// known value so a future endianness flip fails here, not in a consumer:
+    /// `Fr(1)` serializes as `[1, 0, ...]`, never `[..., 0, 1]`.
+    #[test]
+    fn field_to_bytes_is_little_endian() {
+        let bytes = field_to_bytes(&Fr::from(1u64));
+        assert_eq!(bytes[0], 1, "least-significant byte must come first");
+        assert!(
+            bytes[1..].iter().all(|b| *b == 0),
+            "Fr(1) has no higher bytes set"
+        );
+        // And the output is exactly the arkworks compressed serialization.
+        let mut expected = Vec::new();
+        Fr::from(1u64)
+            .serialize_compressed(&mut expected)
+            .expect("serialize Fr(1)");
+        assert_eq!(&bytes[..], &expected[..]);
     }
 
     /// Many random field elements round-trip cleanly. Adds confidence
