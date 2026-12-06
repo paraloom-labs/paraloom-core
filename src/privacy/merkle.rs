@@ -4,7 +4,7 @@
 //! as a leaf. The tree root is used in ZK proofs to prove a commitment exists
 //! without revealing which one.
 
-use crate::privacy::poseidon::poseidon_merkle_pair;
+use crate::privacy::poseidon_circom::v3_merkle_pair;
 use crate::privacy::types::{Commitment, MerklePath};
 use crate::storage::PrivacyStorage;
 use ark_bn254::Fr;
@@ -364,7 +364,7 @@ impl MerkleTree {
     fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
         let l = Fr::from_le_bytes_mod_order(left);
         let r = Fr::from_le_bytes_mod_order(right);
-        let digest = poseidon_merkle_pair(l, r);
+        let digest = v3_merkle_pair(l, r);
         let bytes = digest.into_bigint().to_bytes_le();
         let mut out = [0u8; 32];
         let len = bytes.len().min(32);

@@ -4,8 +4,9 @@ use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use serde::{Deserialize, Serialize};
 
+use crate::privacy::poseidon_circom::v3_merkle_pair;
 use crate::privacy::poseidon::{
-    poseidon_commit_spend, poseidon_merkle_pair, poseidon_nullifier, poseidon_nullifier_spend,
+    poseidon_commit_spend, poseidon_nullifier, poseidon_nullifier_spend,
     poseidon_pubkey, poseidon_signature,
 };
 
@@ -305,7 +306,7 @@ impl MerklePath {
             };
             let l = Fr::from_le_bytes_mod_order(l_bytes);
             let r = Fr::from_le_bytes_mod_order(r_bytes);
-            current = fr_to_bytes_32(poseidon_merkle_pair(l, r));
+            current = fr_to_bytes_32(v3_merkle_pair(l, r));
         }
 
         &current == root
@@ -407,7 +408,7 @@ mod tests {
             };
             let l = Fr::from_le_bytes_mod_order(l_bytes);
             let r = Fr::from_le_bytes_mod_order(r_bytes);
-            current = fr_to_bytes_32(poseidon_merkle_pair(l, r));
+            current = fr_to_bytes_32(v3_merkle_pair(l, r));
         }
         current
     }
