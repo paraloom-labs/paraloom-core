@@ -170,11 +170,17 @@ impl LeaderSelector {
     /// # Returns
     /// Selected leader's NodeId
     pub fn select_leader(&self, seed: &[u8]) -> Result<NodeId> {
-        let active_validators: Vec<_> = self.validators.values().filter(|v| v.is_active).collect();
+        let mut active_validators: Vec<_> =
+            self.validators.values().filter(|v| v.is_active).collect();
 
         if active_validators.is_empty() {
             return Err(anyhow!("No active validators available"));
         }
+
+        // Canonical ordering by NodeId so every validator maps the same seed
+        // to the same leader regardless of HashMap RandomState or insertion
+        // order (#1792).
+        active_validators.sort_by(|a, b| a.node_id.0.cmp(&b.node_id.0));
 
         // Calculate total weight
         let total_weight: u128 = active_validators.iter().map(|v| v.selection_weight()).sum();
@@ -188,7 +194,7 @@ impl LeaderSelector {
 
         // Select validator based on weighted random
         let mut cumulative_weight = 0u128;
-        for validator in active_validators {
+        for validator in &active_validators {
             cumulative_weight += validator.selection_weight();
             if random_value < cumulative_weight {
                 log::debug!(
@@ -201,11 +207,9 @@ impl LeaderSelector {
             }
         }
 
-        // Fallback to last validator (should never happen due to cumulative math)
-        Ok(self
-            .validators
-            .values()
-            .filter(|v| v.is_active)
+        // Fallback to last validator in canonical order (unreachable under
+        // `random_value < total_weight`, kept defensive).
+        Ok(active_validators
             .last()
             .ok_or_else(|| anyhow!("No active validators"))?
             .node_id
@@ -237,7 +241,8 @@ impl LeaderSelector {
         self.validators.get(node_id)
     }
 
-    /// Get all active validators sorted by weight (descending)
+    /// Get all active validators sorted by weight (descending), breaking equal
+    /// weight ties deterministically by `NodeId`.
     pub fn get_validators_by_weight(&self) -> Vec<ValidatorInfo> {
         let mut validators: Vec<_> = self
             .validators
@@ -246,7 +251,11 @@ impl LeaderSelector {
             .cloned()
             .collect();
 
-        validators.sort_by_key(|b| std::cmp::Reverse(b.selection_weight()));
+        validators.sort_by(|a, b| {
+            b.selection_weight()
+                .cmp(&a.selection_weight())
+                .then_with(|| a.node_id.0.cmp(&b.node_id.0))
+        });
         validators
     }
 
@@ -491,5 +500,84 @@ mod tests {
         selector.unregister_validator(&NodeId(vec![1]));
 
         assert_eq!(selector.active_validator_count(), 1);
+    }
+
+    #[test]
+    fn select_leader_is_deterministic_across_insertion_orders_and_instances() {
+        for equal_weights in [true, false] {
+            for trial in 0..128u8 {
+                let mut a = LeaderSelector::new();
+                let mut b = LeaderSelector::new();
+
+                let (w1, w2, w3, w4) = if equal_weights {
+                    (
+                        10_000_000_000,
+                        10_000_000_000,
+                        10_000_000_000,
+                        10_000_000_000,
+                    )
+                } else {
+                    (
+                        10_000_000_000,
+                        20_000_000_000,
+                        30_000_000_000,
+                        40_000_000_000,
+                    )
+                };
+
+                let v1 = ValidatorInfo::new(NodeId(vec![1]), w1, 1000);
+                let v2 = ValidatorInfo::new(NodeId(vec![2]), w2, 1000);
+                let v3 = ValidatorInfo::new(NodeId(vec![3]), w3, 1000);
+                let v4 = ValidatorInfo::new(NodeId(vec![4]), w4, 1000);
+
+                for v in [&v1, &v2, &v3, &v4] {
+                    a.register_validator(v.clone());
+                }
+                for v in [&v4, &v2, &v1, &v3] {
+                    b.register_validator(v.clone());
+                }
+
+                let seed = [trial, u8::from(equal_weights), 0xA5, 0x5A];
+                assert_eq!(
+                    a.select_leader(&seed).unwrap(),
+                    b.select_leader(&seed).unwrap(),
+                    "identical validator sets must agree on leader for seed {:?}",
+                    seed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_validators_by_weight_breaks_ties_deterministically_by_node_id() {
+        let mut a = LeaderSelector::new();
+        let mut b = LeaderSelector::new();
+
+        let v1 = ValidatorInfo::new(NodeId(vec![1]), 10_000_000_000, 1000);
+        let v2 = ValidatorInfo::new(NodeId(vec![2]), 10_000_000_000, 1000);
+        let v3 = ValidatorInfo::new(NodeId(vec![3]), 10_000_000_000, 1000);
+
+        for v in [&v1, &v2, &v3] {
+            a.register_validator(v.clone());
+        }
+        for v in [&v3, &v1, &v2] {
+            b.register_validator(v.clone());
+        }
+
+        let ids_a: Vec<_> = a
+            .get_validators_by_weight()
+            .into_iter()
+            .map(|v| v.node_id)
+            .collect();
+        let ids_b: Vec<_> = b
+            .get_validators_by_weight()
+            .into_iter()
+            .map(|v| v.node_id)
+            .collect();
+        assert_eq!(
+            ids_a,
+            vec![NodeId(vec![1]), NodeId(vec![2]), NodeId(vec![3])]
+        );
+        assert_eq!(ids_a, ids_b);
     }
 }
