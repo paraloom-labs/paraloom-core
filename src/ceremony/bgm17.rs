@@ -51,6 +51,16 @@ use ark_groth16::ProvingKey;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::RngCore;
 use sha2::{Digest, Sha512};
+use zeroize::{Zeroize, Zeroizing};
+
+/// RAII guard that zeroes a referenced `Fr` scalar on every exit path.
+struct ZeroizeFrGuard<'a>(&'a mut Fr);
+
+impl Drop for ZeroizeFrGuard<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 /// Schnorr-style discrete-log-equality proof witnessing that the
 /// same scalar was applied to both the G1 and G2 delta values.
@@ -103,38 +113,55 @@ impl DleqProof {
 /// `δ` is updated. Returns the DLEQ proof witnessing that the
 /// same `δ_i` was applied to both deltas.
 ///
-/// `delta_i` is the contribution's toxic waste. The caller MUST
-/// destroy it after this function returns. The function does not
-/// retain a reference to it; once `apply_contribution` returns,
-/// only the public elements (the updated SRS and the DLEQ proof)
-/// remain.
+/// `delta_i` is the contribution's toxic waste. Inside this call,
+/// `delta_i`, its inverse `δ_i⁻¹`, and the Schnorr DLEQ nonce `k`
+/// are scrubbed with `zeroize` before returning. Because `Fr` is
+/// `Copy`, callers holding their own binding to `delta_i` should
+/// wrap it in `zeroize::Zeroizing<Fr>` (or use
+/// [`apply_contribution_zeroizing`]) so no caller-side stack copy
+/// survives.
 ///
 /// `delta_i` must not be zero. The function returns
 /// [`BgmError::ZeroContribution`] without mutating `pk` if it is.
 pub fn apply_contribution<R: RngCore>(
     pk: &mut ProvingKey<Bn254>,
-    delta_i: Fr,
+    mut delta_i: Fr,
     rng: &mut R,
 ) -> Result<DleqProof, BgmError> {
-    if delta_i.is_zero() {
+    apply_contribution_zeroizing(pk, &mut delta_i, rng)
+}
+
+/// Apply a fresh contribution to `pk` using a mutable reference to
+/// `delta_i`, scrubbing `*delta_i` (along with `δ_i⁻¹` and the DLEQ
+/// nonce `k`) via `zeroize` on every return path without copying
+/// `delta_i` across the call boundary (#1796).
+pub fn apply_contribution_zeroizing<R: RngCore>(
+    pk: &mut ProvingKey<Bn254>,
+    delta_i: &mut Fr,
+    rng: &mut R,
+) -> Result<DleqProof, BgmError> {
+    let delta_guard = ZeroizeFrGuard(delta_i);
+    if delta_guard.0.is_zero() {
         return Err(BgmError::ZeroContribution);
     }
-    let delta_inv = delta_i.inverse().ok_or(BgmError::ZeroContribution)?;
+    let delta_inv = Zeroizing::new(delta_guard.0.inverse().ok_or(BgmError::ZeroContribution)?);
 
     let delta_before_g1 = pk.delta_g1;
     let delta_before_g2 = pk.vk.delta_g2;
 
-    pk.delta_g1 = (pk.delta_g1 * delta_i).into_affine();
-    pk.vk.delta_g2 = (pk.vk.delta_g2 * delta_i).into_affine();
-    apply_scalar_to_g1_vec(&mut pk.h_query, delta_inv);
-    apply_scalar_to_g1_vec(&mut pk.l_query, delta_inv);
+    pk.delta_g1 = (pk.delta_g1 * *delta_guard.0).into_affine();
+    pk.vk.delta_g2 = (pk.vk.delta_g2 * *delta_guard.0).into_affine();
+    apply_scalar_to_g1_vec(&mut pk.h_query, &delta_inv);
+    apply_scalar_to_g1_vec(&mut pk.l_query, &delta_inv);
 
     let delta_after_g1 = pk.delta_g1;
     let delta_after_g2 = pk.vk.delta_g2;
 
-    let k = Fr::rand(rng);
-    let r_g1 = (delta_before_g1 * k).into_affine();
-    let r_g2 = (delta_before_g2 * k).into_affine();
+    // Zeroize the Schnorr nonce `k` as well: leaking `k` alongside public
+    // `(R, c, s)` would allow recovering `delta_i = (s - k) * c⁻¹`.
+    let k = Zeroizing::new(Fr::rand(rng));
+    let r_g1 = (delta_before_g1 * *k).into_affine();
+    let r_g2 = (delta_before_g2 * *k).into_affine();
     let c = fiat_shamir_challenge(
         &delta_before_g1,
         &delta_after_g1,
@@ -143,7 +170,7 @@ pub fn apply_contribution<R: RngCore>(
         &r_g1,
         &r_g2,
     );
-    let s = k + c * delta_i;
+    let s = *k + c * *delta_guard.0;
 
     Ok(DleqProof { r_g1, r_g2, s })
 }
@@ -212,9 +239,9 @@ pub fn verify_contribution_deltas(
     Ok(())
 }
 
-fn apply_scalar_to_g1_vec(points: &mut [G1Affine], scalar: Fr) {
+fn apply_scalar_to_g1_vec(points: &mut [G1Affine], scalar: &Fr) {
     for point in points.iter_mut() {
-        *point = (*point * scalar).into_affine();
+        *point = (*point * *scalar).into_affine();
     }
 }
 
@@ -449,5 +476,22 @@ mod tests {
             let expected = (*before * delta_inv).into_affine();
             assert_eq!(*after, expected, "l_query[{}] mismatch", i);
         }
+    }
+
+    #[test]
+    fn apply_contribution_zeroizing_scrubs_secret_scalar() {
+        let pk_before = fresh_pk();
+        let mut pk_after = pk_before.clone();
+        let mut rng = test_rng();
+        let mut delta_i = Fr::rand(&mut rng);
+        assert!(!delta_i.is_zero(), "sampled scalar should be non-zero");
+
+        let proof = apply_contribution_zeroizing(&mut pk_after, &mut delta_i, &mut rng)
+            .expect("contribution succeeds");
+        assert!(
+            delta_i.is_zero(),
+            "apply_contribution_zeroizing must scrub delta_i before returning"
+        );
+        verify_contribution(&pk_before, &pk_after, &proof).expect("DLEQ still verifies");
     }
 }

@@ -15,10 +15,11 @@ use ark_ff::UniformRand;
 use ark_groth16::ProvingKey;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::{CryptoRng, RngCore};
+use zeroize::Zeroizing;
 
 use crate::types::NodeId;
 
-use super::bgm17::{apply_contribution, BgmError};
+use super::bgm17::{apply_contribution_zeroizing, BgmError};
 use super::transcript::{
     CircuitId, Contribution, Phase2Transcript, TranscriptError, TranscriptHash,
 };
@@ -50,9 +51,13 @@ pub enum ContributeError {
 /// The caller supplies `prior_pk` and the previous `prior_transcript`
 /// (or `None` for the very first contribution, in which case
 /// `initial_srs_hash` seeds the transcript). `delta_i` is sampled
-/// inside this function from `rng` and is dropped at the end of the
-/// call so it does not outlive the stack frame; the caller's `rng`
-/// remains the only entropy reference.
+/// inside this function from `rng` into a `zeroize::Zeroizing<Fr>`
+/// wrapper and explicitly zeroized (along with its inverse `δ_i⁻¹`
+/// and the DLEQ nonce `k`) before returning; the caller's `rng`
+/// remains the only entropy reference. Best-effort memory zeroization
+/// reduces secret retention in process memory, though standard
+/// air-gapped ceremony hygiene still applies for CPU registers or OS
+/// paging.
 ///
 /// `contributor_pubkey` and `signature` on the resulting
 /// Contribution are left empty in this commit; a follow-up PR
@@ -69,8 +74,9 @@ pub fn contribute<R: RngCore + CryptoRng>(
     attestation: String,
     rng: &mut R,
 ) -> Result<(ProvingKey<Bn254>, Phase2Transcript), ContributeError> {
-    let delta_i = Fr::rand(rng);
-    let proof = apply_contribution(&mut prior_pk, delta_i, rng)?;
+    let mut delta_i = Zeroizing::new(Fr::rand(rng));
+    let proof = apply_contribution_zeroizing(&mut prior_pk, &mut delta_i, rng)?;
+    drop(delta_i);
 
     let mut delta_after_g1 = Vec::new();
     prior_pk
