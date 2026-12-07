@@ -1572,4 +1572,89 @@ mod tests {
             assert_eq!(info.stake_amount, 1_000_000_000);
         }
     }
+
+    /// A single Byzantine `Invalid` vote (< 1/3 of a 4-validator set with
+    /// threshold 3) must not prematurely abort settlement while an unvoted
+    /// honest validator can still complete a `Valid` quorum (#1791).
+    #[tokio::test]
+    async fn single_byzantine_invalid_vote_cannot_abort_honest_quorum() {
+        let (mut c, mut approvals) = TransactVerificationCoordinator::new_with_approvals();
+        c.set_consensus_thresholds(3, 4);
+        for (i, w) in [(0, "W0"), (1, "W1"), (2, "W2"), (3, "W3")] {
+            c.register_validator_with_wallet(NodeId(vec![i]), Some(w.to_string()))
+                .await;
+        }
+        c.sync_onchain_stakes(
+            stakes(&[
+                ("W0", 1_000_000_000),
+                ("W1", 1_000_000_000),
+                ("W2", 1_000_000_000),
+                ("W3", 1_000_000_000),
+            ]),
+            4_000_000_000,
+        )
+        .await;
+
+        let req = canonical_request();
+        let rid = req.request_id.clone();
+        c.start_verification(req).await.unwrap();
+
+        // Byzantine W3 votes Invalid first, followed by honest W0 and W1.
+        c.submit_result(vote(&rid, 3, "W3", false)).await.unwrap();
+        c.submit_result(vote(&rid, 0, "W0", true)).await.unwrap();
+        c.submit_result(vote(&rid, 1, "W1", true)).await.unwrap();
+
+        assert_eq!(
+            c.check_consensus(&rid).await.unwrap(),
+            None,
+            "1 Invalid + 2 Valid out of 4 must stay pending while W2 can still vote Valid"
+        );
+        assert!(approvals.try_recv().is_err());
+
+        // Honest W2 arrives and completes the 3-of-4 Valid quorum.
+        c.submit_result(vote(&rid, 2, "W2", true)).await.unwrap();
+        assert_eq!(
+            c.check_consensus(&rid).await.unwrap(),
+            Some(VerificationVote::Valid)
+        );
+        assert!(
+            approvals.try_recv().is_ok(),
+            "honest 3-of-4 Valid quorum must emit ApprovedTransact"
+        );
+    }
+
+    #[tokio::test]
+    async fn consensus_rejects_once_valid_quorum_is_unreachable() {
+        let (mut c, mut approvals) = TransactVerificationCoordinator::new_with_approvals();
+        c.set_consensus_thresholds(3, 4);
+        for (i, w) in [(0, "W0"), (1, "W1"), (2, "W2"), (3, "W3")] {
+            c.register_validator_with_wallet(NodeId(vec![i]), Some(w.to_string()))
+                .await;
+        }
+        c.sync_onchain_stakes(
+            stakes(&[
+                ("W0", 1_000_000_000),
+                ("W1", 1_000_000_000),
+                ("W2", 1_000_000_000),
+                ("W3", 1_000_000_000),
+            ]),
+            4_000_000_000,
+        )
+        .await;
+
+        let req = canonical_request();
+        let rid = req.request_id.clone();
+        c.start_verification(req).await.unwrap();
+
+        // 2 Invalid votes out of 4 make a 3-vote Valid quorum unreachable.
+        c.submit_result(vote(&rid, 3, "W3", false)).await.unwrap();
+        assert_eq!(c.check_consensus(&rid).await.unwrap(), None);
+
+        c.submit_result(vote(&rid, 2, "W2", false)).await.unwrap();
+        assert!(matches!(
+            c.check_consensus(&rid).await.unwrap(),
+            Some(VerificationVote::Invalid { .. })
+        ));
+        assert!(approvals.try_recv().is_err());
+    }
 }

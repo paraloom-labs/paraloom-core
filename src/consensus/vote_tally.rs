@@ -147,8 +147,16 @@ impl VoteTally {
 
     /// Whether consensus has been reached among the eligible wallets — those in
     /// `eligible_wallets` (the staked on-chain co-sign set minus equivocators).
+    ///
+    /// Consensus is decisive only when either:
+    /// - at least `min_validators_for_consensus` eligible wallets voted `Valid`, or
+    /// - enough eligible wallets voted `Invalid` that a `Valid` quorum is
+    ///   mathematically unreachable among `eligible_wallets` (#1791).
     pub async fn has_consensus(&self, eligible_wallets: &HashSet<String>) -> bool {
-        self.count_eligible_votes(eligible_wallets).await >= self.min_validators_for_consensus
+        let (valid_count, invalid_count) =
+            self.count_eligible_vote_polarity(eligible_wallets).await;
+        valid_count >= self.min_validators_for_consensus
+            || self.valid_quorum_unreachable(eligible_wallets.len(), invalid_count)
     }
 
     /// Check if consensus deadline has passed
@@ -157,13 +165,38 @@ impl VoteTally {
         now > self.deadline
     }
 
-    /// Number of submitted votes whose wallet is in `eligible_wallets`.
-    async fn count_eligible_votes(&self, eligible_wallets: &HashSet<String>) -> usize {
+    /// Count `(valid_count, invalid_count)` among submitted votes whose wallet
+    /// is in `eligible_wallets`.
+    async fn count_eligible_vote_polarity(
+        &self,
+        eligible_wallets: &HashSet<String>,
+    ) -> (usize, usize) {
         let votes = self.votes.read().await;
-        votes
-            .keys()
-            .filter(|wallet| eligible_wallets.contains(*wallet))
-            .count()
+        let mut valid_count = 0usize;
+        let mut invalid_count = 0usize;
+        for (wallet, rec) in votes.iter() {
+            if eligible_wallets.contains(wallet) {
+                if rec.vote.is_valid() {
+                    valid_count += 1;
+                } else {
+                    invalid_count += 1;
+                }
+            }
+        }
+        (valid_count, invalid_count)
+    }
+
+    /// Whether a `Valid` quorum is mathematically unreachable among
+    /// `eligible_set_size` eligible wallets given `invalid_count` eligible
+    /// `Invalid` votes.
+    ///
+    /// Requires at least one eligible `Invalid` vote and a full-enough eligible
+    /// set (`>= min_validators_for_consensus`) so an empty or uninitialized
+    /// snapshot never prematurely finalizes a rejection with zero votes.
+    fn valid_quorum_unreachable(&self, eligible_set_size: usize, invalid_count: usize) -> bool {
+        invalid_count > 0
+            && eligible_set_size >= self.min_validators_for_consensus
+            && eligible_set_size.saturating_sub(invalid_count) < self.min_validators_for_consensus
     }
 
     /// Compute the consensus result, counting only votes whose wallet is in
@@ -175,40 +208,32 @@ impl VoteTally {
         &self,
         eligible_wallets: &HashSet<String>,
     ) -> Result<VerificationVote> {
-        let votes = self.votes.read().await;
-
-        let mut eligible: Vec<&VerificationVote> = Vec::with_capacity(votes.len());
-        let mut excluded = 0usize;
-        for (wallet, rec) in votes.iter() {
-            if eligible_wallets.contains(wallet) {
-                eligible.push(&rec.vote);
-            } else {
-                excluded += 1;
-            }
-        }
-
-        if eligible.len() < self.min_validators_for_consensus {
-            return Err(anyhow!(
-                "Not enough eligible votes: {} < {} (excluded {} not in the staked set)",
-                eligible.len(),
-                self.min_validators_for_consensus,
-                excluded
-            ));
-        }
-
-        let valid_count = eligible.iter().filter(|v| v.is_valid()).count();
-        let invalid_count = eligible.len() - valid_count;
+        let (valid_count, invalid_count) =
+            self.count_eligible_vote_polarity(eligible_wallets).await;
 
         if valid_count >= self.min_validators_for_consensus {
-            Ok(VerificationVote::Valid)
-        } else {
-            Ok(VerificationVote::Invalid {
-                reason: format!(
-                    "Consensus rejected: {} valid, {} invalid (need {})",
-                    valid_count, invalid_count, self.min_validators_for_consensus
-                ),
-            })
+            return Ok(VerificationVote::Valid);
         }
+
+        if self.valid_quorum_unreachable(eligible_wallets.len(), invalid_count) {
+            return Ok(VerificationVote::Invalid {
+                reason: format!(
+                    "Consensus rejected: {} valid, {} invalid out of {} eligible (need {} valid)",
+                    valid_count,
+                    invalid_count,
+                    eligible_wallets.len(),
+                    self.min_validators_for_consensus
+                ),
+            });
+        }
+
+        Err(anyhow!(
+            "Not enough decisive eligible votes: {} valid, {} invalid out of {} eligible (need {} valid)",
+            valid_count,
+            invalid_count,
+            eligible_wallets.len(),
+            self.min_validators_for_consensus
+        ))
     }
 
     /// Get completion percentage
@@ -357,5 +382,123 @@ mod tests {
             }
             _ => panic!("expected wallet-keyed equivocation evidence"),
         }
+    }
+
+    #[tokio::test]
+    async fn single_invalid_vote_does_not_abort_while_valid_quorum_is_reachable() {
+        let tally = VoteTally::new("req-byz".to_string(), 3, 4);
+        let eligible = wallets(&["W0", "W1", "W2", "W3"]);
+
+        // 1 Byzantine Invalid + 2 honest Valid: 3rd honest voter (W2) can still complete quorum.
+        tally
+            .submit_vote(
+                "W3".into(),
+                NodeId(vec![3]),
+                VerificationVote::Invalid {
+                    reason: "byzantine".into(),
+                },
+                vec![3],
+            )
+            .await
+            .unwrap();
+        tally
+            .submit_vote(
+                "W0".into(),
+                NodeId(vec![0]),
+                VerificationVote::Valid,
+                vec![0],
+            )
+            .await
+            .unwrap();
+        tally
+            .submit_vote(
+                "W1".into(),
+                NodeId(vec![1]),
+                VerificationVote::Valid,
+                vec![1],
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !tally.has_consensus(&eligible).await,
+            "consensus must remain pending while remaining honest voter can form Valid quorum"
+        );
+        assert!(tally.consensus_result(&eligible).await.is_err());
+
+        // W2 votes Valid -> quorum completes as Valid.
+        tally
+            .submit_vote(
+                "W2".into(),
+                NodeId(vec![2]),
+                VerificationVote::Valid,
+                vec![2],
+            )
+            .await
+            .unwrap();
+        assert!(tally.has_consensus(&eligible).await);
+        assert_eq!(
+            tally.consensus_result(&eligible).await.unwrap(),
+            VerificationVote::Valid
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_verdict_finalizes_once_valid_quorum_is_mathematically_unreachable() {
+        let tally = VoteTally::new("req-rej".to_string(), 3, 4);
+        let eligible = wallets(&["W0", "W1", "W2", "W3"]);
+
+        // 2 Invalid out of 4 (need 3 Valid) -> at most 2 Valid possible, unreachable.
+        tally
+            .submit_vote(
+                "W3".into(),
+                NodeId(vec![3]),
+                VerificationVote::Invalid {
+                    reason: "bad proof".into(),
+                },
+                vec![3],
+            )
+            .await
+            .unwrap();
+        assert!(!tally.has_consensus(&eligible).await);
+
+        tally
+            .submit_vote(
+                "W2".into(),
+                NodeId(vec![2]),
+                VerificationVote::Invalid {
+                    reason: "bad proof".into(),
+                },
+                vec![2],
+            )
+            .await
+            .unwrap();
+        assert!(tally.has_consensus(&eligible).await);
+        assert!(matches!(
+            tally.consensus_result(&eligible).await.unwrap(),
+            VerificationVote::Invalid { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn empty_or_undersized_eligible_set_does_not_prematurely_reject() {
+        let tally = VoteTally::new("req-empty".to_string(), 3, 4);
+        let empty: HashSet<String> = HashSet::new();
+        assert!(!tally.has_consensus(&empty).await);
+        assert!(tally.consensus_result(&empty).await.is_err());
+
+        let undersized = wallets(&["W0", "W1"]);
+        tally
+            .submit_vote(
+                "W0".into(),
+                NodeId(vec![0]),
+                VerificationVote::Invalid {
+                    reason: "bad".into(),
+                },
+                vec![0],
+            )
+            .await
+            .unwrap();
+        assert!(!tally.has_consensus(&undersized).await);
     }
 }
