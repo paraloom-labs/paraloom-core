@@ -28,28 +28,99 @@ pub fn quorum_threshold(total_active_stake: u64) -> u64 {
     total_active_stake.saturating_mul(2) / 3 + 1
 }
 
+/// Decoded optional trailing args of the `transact` / `transact_spl`
+/// instructions (#1794): one `ValidatorAccount` blob per quorum co-signer,
+/// serialized when the settlement was ASSEMBLED (co-sign time), plus the
+/// eligible stake the quorum was assembled under.
+#[derive(Clone, Debug)]
+pub struct FrozenQuorum {
+    /// One serialized `ValidatorAccount` per co-signer, in account order.
+    pub accounts: Vec<Vec<u8>>,
+    /// The assembly-time `eligible_stake` denominator.
+    pub eligible_stake: u64,
+}
+
+/// Decode the optional frozen-quorum trailing bytes of a settlement instruction
+/// (#1794). Layout: `u8 count || (u16 len || bytes)* || u64 eligible_stake`,
+/// all lengths little-endian. Empty input means the caller sent no metadata
+/// (legacy wire form: judge against the live registry, today's behaviour).
+pub fn parse_frozen_quorum(data: &[u8]) -> Result<Option<FrozenQuorum>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let mut offset = 0usize;
+    fn take<'a>(offset: &mut usize, len: usize, data: &'a [u8]) -> Result<&'a [u8]> {
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= data.len())
+            .ok_or(BridgeError::FrozenQuorumMalformed)?;
+        let slice = &data[*offset..end];
+        *offset = end;
+        Ok(slice)
+    }
+    let count = take(&mut offset, 1, data)?[0] as usize;
+    let mut accounts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = u16::from_le_bytes(
+            take(&mut offset, 2, data)?
+                .try_into()
+                .map_err(|_| BridgeError::FrozenQuorumMalformed)?,
+        ) as usize;
+        accounts.push(take(&mut offset, len, data)?.to_vec());
+    }
+    let eligible_stake = u64::from_le_bytes(
+        take(&mut offset, 8, data)?
+            .try_into()
+            .map_err(|_| BridgeError::FrozenQuorumMalformed)?,
+    );
+    // Trailing bytes after the declared fields are ambiguous: reject rather
+    // than silently ignore a future field appended without an offset protocol.
+    if offset != data.len() {
+        return Err(BridgeError::FrozenQuorumMalformed.into());
+    }
+    Ok(Some(FrozenQuorum {
+        accounts,
+        eligible_stake,
+    }))
+}
+
 /// Verify that a stake-weighted supermajority of registered, active validators
 /// co-signed this transaction. Returns [`BridgeError::QuorumNotMet`] if the
 /// summed stake of the distinct active validators present and signing is below
 /// [`quorum_threshold`] of the registry's total active stake.
+///
+/// `frozen` is the optional assembly-time snapshot (#1794): when present, each
+/// quorum pair whose index falls inside `frozen.accounts` is judged against
+/// its FROZEN `ValidatorAccount` bytes and threshold against the FROZEN
+/// eligible stake, so a co-signer's exit between assembly and landing cannot
+/// strand the pre-signed settlement. Pairs beyond the frozen list (extra
+/// signers) are judged live. Safety is preserved either way: the frozen bytes
+/// must still be the canonical PDA's own account, active at assembly, and the
+/// counted stake can never exceed the frozen eligible total.
 pub fn verify_validator_quorum(
     program_id: &Pubkey,
     registry: &ValidatorRegistry,
     settlement_authority: &Pubkey,
     authority_active_stake: u64,
     quorum_accounts: &[AccountInfo],
+    frozen: Option<&FrozenQuorum>,
 ) -> Result<()> {
     // The settlement authority is not an independent second factor: its own
     // stake counts toward neither the tally nor the denominator. Subtracting it
     // keeps the threshold a supermajority of exactly the stake that can be
     // counted, so a compromised settlement key still needs an independent
     // supermajority to settle.
-    let eligible_stake = registry
+    let live_eligible_stake = registry
         .total_active_stake
         .saturating_sub(authority_active_stake);
+    let eligible_stake = match frozen {
+        Some(frozen) => frozen.eligible_stake,
+        None => live_eligible_stake,
+    };
     let threshold = quorum_threshold(eligible_stake);
     let mut counted_stake: u64 = 0;
     let mut seen: Vec<Pubkey> = Vec::new();
+    let mut pair_index = 0usize;
 
     for pair in quorum_accounts.chunks(2) {
         if pair.len() != 2 {
@@ -57,6 +128,8 @@ pub fn verify_validator_quorum(
         }
         let wallet = &pair[0];
         let pda = &pair[1];
+        let frozen_account = frozen.and_then(|frozen| frozen.accounts.get(pair_index));
+        pair_index += 1;
 
         // The wallet must have signed this transaction.
         if !wallet.is_signer {
@@ -79,9 +152,17 @@ pub fn verify_validator_quorum(
             continue;
         }
         let data = pda.try_borrow_data()?;
-        let validator = match ValidatorAccount::try_deserialize(&mut &data[..]) {
-            Ok(v) => v,
-            Err(_) => continue,
+        // With a frozen account for this pair, judge the frozen bytes (the
+        // state at assembly); otherwise the live PDA state (legacy).
+        let validator: ValidatorAccount = match frozen_account {
+            Some(blob) => match ValidatorAccount::try_deserialize(&mut &blob[..]) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            None => match ValidatorAccount::try_deserialize(&mut &data[..]) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
         };
         if !validator.is_active || validator.validator != *wallet.key {
             continue;
@@ -174,7 +255,7 @@ mod tests {
     #[test]
     fn empty_quorum_is_rejected() {
         assert!(
-            verify_validator_quorum(&prog(), &registry(3), &Pubkey::default(), 0, &[]).is_err()
+            verify_validator_quorum(&prog(), &registry(3), &Pubkey::default(), 0, &[], None).is_err()
         );
     }
 
@@ -196,7 +277,7 @@ mod tests {
         let s1 = AccountInfo::new(&w1, true, false, &mut l1, &mut e1, &sys, false, 0);
         let a1 = AccountInfo::new(&pda1, false, false, &mut lp1, &mut d1, &p, false, 0);
         let accts = [s0, a0, s1, a1];
-        assert!(verify_validator_quorum(&p, &registry(2), &Pubkey::default(), 0, &accts).is_ok());
+        assert!(verify_validator_quorum(&p, &registry(2), &Pubkey::default(), 0, &accts, None).is_ok());
     }
 
     #[test]
@@ -212,7 +293,7 @@ mod tests {
         let s0 = AccountInfo::new(&w0, true, false, &mut l0, &mut e0, &sys, false, 0);
         let a0 = AccountInfo::new(&pda0, false, false, &mut lp0, &mut d0, &p, false, 0);
         let accts = [s0, a0];
-        assert!(verify_validator_quorum(&p, &registry(3), &Pubkey::default(), 0, &accts).is_err());
+        assert!(verify_validator_quorum(&p, &registry(3), &Pubkey::default(), 0, &accts, None).is_err());
     }
 
     #[test]
@@ -228,7 +309,7 @@ mod tests {
         let s0 = AccountInfo::new(&w0, false, false, &mut l0, &mut e0, &sys, false, 0);
         let a0 = AccountInfo::new(&pda0, false, false, &mut lp0, &mut d0, &p, false, 0);
         let accts = [s0, a0];
-        assert!(verify_validator_quorum(&p, &registry(1), &Pubkey::default(), 0, &accts).is_err());
+        assert!(verify_validator_quorum(&p, &registry(1), &Pubkey::default(), 0, &accts, None).is_err());
     }
 
     #[test]
@@ -243,7 +324,7 @@ mod tests {
         let s0 = AccountInfo::new(&w0, true, false, &mut l0, &mut e0, &sys, false, 0);
         let a0 = AccountInfo::new(&pda0, false, false, &mut lp0, &mut d0, &p, false, 0);
         let accts = [s0, a0];
-        assert!(verify_validator_quorum(&p, &registry(1), &Pubkey::default(), 0, &accts).is_err());
+        assert!(verify_validator_quorum(&p, &registry(1), &Pubkey::default(), 0, &accts, None).is_err());
     }
 
     #[test]
@@ -260,7 +341,7 @@ mod tests {
         let s0 = AccountInfo::new(&w0, true, false, &mut l0, &mut e0, &sys, false, 0);
         let a0 = AccountInfo::new(&bad_pda, false, false, &mut lp0, &mut d0, &p, false, 0);
         let accts = [s0, a0];
-        assert!(verify_validator_quorum(&p, &registry(1), &Pubkey::default(), 0, &accts).is_err());
+        assert!(verify_validator_quorum(&p, &registry(1), &Pubkey::default(), 0, &accts, None).is_err());
     }
 
     #[test]
@@ -279,7 +360,7 @@ mod tests {
         let s0b = AccountInfo::new(&w0, true, false, &mut l0b, &mut e0b, &sys, false, 0);
         let a0b = AccountInfo::new(&pda0, false, false, &mut lp0b, &mut d0b, &p, false, 0);
         let accts = [s0, a0, s0b, a0b];
-        assert!(verify_validator_quorum(&p, &registry(2), &Pubkey::default(), 0, &accts).is_err());
+        assert!(verify_validator_quorum(&p, &registry(2), &Pubkey::default(), 0, &accts, None).is_err());
     }
 
     #[test]
@@ -302,7 +383,8 @@ mod tests {
             &registry_with_stake(3, 9_000_000_000),
             &Pubkey::default(),
             0,
-            &[s_big, a_big]
+            &[s_big, a_big],
+            None,
         )
         .is_ok());
 
@@ -330,7 +412,8 @@ mod tests {
             &registry_with_stake(3, 9_000_000_000),
             &Pubkey::default(),
             0,
-            &[s_small, a_small]
+            &[s_small, a_small],
+            None,
         )
         .is_err());
     }
@@ -351,7 +434,7 @@ mod tests {
         let aa = AccountInfo::new(&pda_auth, false, false, &mut lpa, &mut d_auth, &p, false, 0);
         // The authority signing by itself contributes 0 → below threshold.
         assert!(
-            verify_validator_quorum(&p, &registry(2), &auth, 1_000_000_000, &[sa, aa]).is_err()
+            verify_validator_quorum(&p, &registry(2), &auth, 1_000_000_000, &[sa, aa], None).is_err()
         );
     }
 
@@ -370,7 +453,7 @@ mod tests {
         let mut ei = [0u8; 0];
         let si = AccountInfo::new(&ind, true, false, &mut li, &mut ei, &sys, false, 0);
         let ai = AccountInfo::new(&pda_ind, false, false, &mut lpi, &mut d_ind, &p, false, 0);
-        assert!(verify_validator_quorum(&p, &registry(2), &auth, 1_000_000_000, &[si, ai]).is_ok());
+        assert!(verify_validator_quorum(&p, &registry(2), &auth, 1_000_000_000, &[si, ai], None).is_ok());
     }
 
     #[test]
@@ -394,8 +477,157 @@ mod tests {
             &registry_with_stake(2, 2_000_000_000),
             &Pubkey::default(),
             0,
-            &[s, a]
+            &[s, a],
+            None,
         )
         .is_err());
+    }
+
+    /// #1794: the pivotal-exit race. The registry has already moved (B's exit
+    /// zeroed it: total 2 SOL, threshold 2), but the frozen metadata carries B's
+    /// pre-exit account (9 SOL active) and the pre-exit eligible denominator
+    /// (10 SOL) — the settlement lands against the set it was co-signed under.
+    #[test]
+    fn frozen_quorum_survives_a_pivotal_exit() {
+        let p = prog();
+        let sys = anchor_lang::solana_program::system_program::ID;
+        // B: 9 SOL, active at assembly.
+        let b = Pubkey::new_unique();
+        let (pda_b, _) = Pubkey::find_program_address(&[b"validator", b.as_ref()], &p);
+        let mut d_b_live = validator_data(b, false); // post-exit live state
+        let frozen_blob = validator_data_staked(b, true, 9_000_000_000);
+        // Live registry after the exit: 2 SOL total (authority 1 + C 1, B gone).
+        let registry = registry_with_stake(2, 2_000_000_000);
+        let frozen = FrozenQuorum {
+            accounts: vec![frozen_blob.clone()],
+            eligible_stake: 10_000_000_000, // pre-exit eligible (11 - 1 authority)
+        };
+
+        // Frozen bytes: B counted at its assembly-time 9 SOL → threshold 7 met.
+        {
+            let (mut lb, mut lpb) = (0u64, 0u64);
+            let mut eb = [0u8; 0];
+            let s_b = AccountInfo::new(&b, true, false, &mut lb, &mut eb, &sys, false, 0);
+            let a_b = AccountInfo::new(&pda_b, false, false, &mut lpb, &mut d_b_live, &p, false, 0);
+            assert!(verify_validator_quorum(
+                &p,
+                &registry,
+                &Pubkey::default(),
+                0,
+                &[s_b, a_b],
+                Some(&frozen)
+            )
+            .is_ok());
+        }
+        // Same accounts judged live (no frozen metadata) strand: counted 0.
+        {
+            let (mut lb, mut lpb) = (0u64, 0u64);
+            let mut eb = [0u8; 0];
+            let s_b = AccountInfo::new(&b, true, false, &mut lb, &mut eb, &sys, false, 0);
+            let mut d_b_live2 = validator_data(b, false);
+            let a_b = AccountInfo::new(
+                &pda_b,
+                false,
+                false,
+                &mut lpb,
+                &mut d_b_live2,
+                &p,
+                false,
+                0,
+            );
+            assert!(verify_validator_quorum(
+                &p,
+                &registry,
+                &Pubkey::default(),
+                0,
+                &[s_b, a_b],
+                None
+            )
+            .is_err());
+        }
+    }
+
+    /// #1794 safety: an exited signer's FROZEN bytes still gate. B froze its
+    /// account as inactive-with-0-stake (exited before assembly), so even with
+    /// a generous frozen denominator B alone cannot meet the threshold.
+    #[test]
+    fn frozen_inactive_signer_cannot_inflate_quorum() {
+        let p = prog();
+        let sys = anchor_lang::solana_program::system_program::ID;
+        let b = Pubkey::new_unique();
+        let (pda_b, _) = Pubkey::find_program_address(&[b"validator", b.as_ref()], &p);
+        let mut d_b = validator_data(b, false);
+        let frozen_blob = validator_data_staked(b, false, 0);
+        let (mut lb, mut lpb) = (0u64, 0u64);
+        let mut eb = [0u8; 0];
+        let s_b = AccountInfo::new(&b, true, false, &mut lb, &mut eb, &sys, false, 0);
+        let a_b = AccountInfo::new(&pda_b, false, false, &mut lpb, &mut d_b, &p, false, 0);
+        let frozen = FrozenQuorum {
+            accounts: vec![frozen_blob],
+            eligible_stake: 10_000_000_000,
+        };
+        assert!(verify_validator_quorum(
+            &p,
+            &registry_with_stake(2, 2_000_000_000),
+            &Pubkey::default(),
+            0,
+            &[s_b, a_b],
+            Some(&frozen)
+        )
+        .is_err());
+    }
+
+    /// #1794 safety: frozen bytes claim MORE stake than the frozen denominator
+    /// accounts for — the counted<=eligible bound must still reject.
+    #[test]
+    fn frozen_counted_above_frozen_eligible_is_rejected() {
+        let p = prog();
+        let sys = anchor_lang::solana_program::system_program::ID;
+        let w = Pubkey::new_unique();
+        let (pda, _) = Pubkey::find_program_address(&[b"validator", w.as_ref()], &p);
+        let mut d = validator_data(w, true);
+        let frozen_blob = validator_data_staked(w, true, 5_000_000_000);
+        let (mut l, mut lp) = (0u64, 0u64);
+        let mut e = [0u8; 0];
+        let s = AccountInfo::new(&w, true, false, &mut l, &mut e, &sys, false, 0);
+        let a = AccountInfo::new(&pda, false, false, &mut lp, &mut d, &p, false, 0);
+        let frozen = FrozenQuorum {
+            accounts: vec![frozen_blob],
+            eligible_stake: 2_000_000_000,
+        };
+        assert!(verify_validator_quorum(
+            &p,
+            &registry_with_stake(2, 2_000_000_000),
+            &Pubkey::default(),
+            0,
+            &[s, a],
+            Some(&frozen)
+        )
+        .is_err());
+    }
+
+    /// #1794: the trailing-bytes decoder.
+    #[test]
+    fn frozen_quorum_decoding() {
+        let blob_a = validator_data(Pubkey::new_unique(), true);
+        let blob_b = validator_data_staked(Pubkey::new_unique(), true, 7_000_000_000);
+        let mut enc = vec![2u8];
+        for blob in [&blob_a, &blob_b] {
+            enc.extend_from_slice(&(blob.len() as u16).to_le_bytes());
+            enc.extend_from_slice(blob);
+        }
+        enc.extend_from_slice(&12_345_678_901u64.to_le_bytes());
+        let decoded = parse_frozen_quorum(&enc).unwrap().unwrap();
+        assert_eq!(decoded.accounts, vec![blob_a, blob_b]);
+        assert_eq!(decoded.eligible_stake, 12_345_678_901);
+
+        // Empty input = no metadata (legacy wire form).
+        assert!(parse_frozen_quorum(&[]).unwrap().is_none());
+        // Truncated, short-count, and trailing-garbage encodings are typed errors.
+        assert!(parse_frozen_quorum(&enc[..enc.len() - 1]).is_err());
+        let mut trailing = enc.clone();
+        trailing.push(0);
+        assert!(parse_frozen_quorum(&trailing).is_err());
+        assert!(parse_frozen_quorum(&[1u8, 5, 0]).is_err());
     }
 }

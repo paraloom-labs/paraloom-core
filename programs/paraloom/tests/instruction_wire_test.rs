@@ -29,6 +29,7 @@ fn transact_wire_layout_matches_offchain_builder() {
         root: [0x33; 32],
         ext_amount: -2,
         proof: vec![0xEF; 3],
+        frozen_quorum: Vec::new(),
     }
     .data();
 
@@ -47,7 +48,11 @@ fn transact_wire_layout_matches_offchain_builder() {
         &[0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
     );
     assert_eq!(&data[176..180], &[3, 0, 0, 0]);
-    assert_eq!(&data[180..], &[0xEF; 3]);
+    assert_eq!(&data[180..183], &[0xEF; 3]);
+    // #1794 frozen-quorum trailing arg: empty Vec<u8> borsh-encodes as a
+    // u32 length prefix (four zero bytes), so the wire form ends with four
+    // zero bytes.
+    assert_eq!(&data[183..], &[0, 0, 0, 0]);
 }
 
 #[test]
