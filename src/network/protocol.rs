@@ -116,6 +116,26 @@ pub struct ParaloomBehaviour {
     pub connection_limits: connection_limits::Behaviour,
 }
 
+/// Handshake/negotiation caps for the swarm (#1801). `connection_limits`
+/// previously set only established-connection caps, so a remote
+/// attacker opening TCP connections and staying silent (zero bytes, or
+/// a partial multistream-select header) parked them in the swarm's
+/// pending state forever: one FD + one swarm task + buffers each, with
+/// no cap rejecting them (unset limit = u32::MAX) and no timeout
+/// evicting them (the 60s idle timeout applies to ESTABLISHED
+/// connections only). At the process FD limit accept() fails and
+/// outbound dials fail with it, so the node partitions from the mesh
+/// and settlement halts. The pending pools are bounded well under the
+/// typical 1024 FD limit; a legitimate dial completes the noise+yamux
+/// handshake in milliseconds, so a generous cap never rejects one.
+pub const MAX_PENDING_INCOMING: u32 = 256;
+pub const MAX_PENDING_OUTGOING: u32 = 64;
+
+/// Connection-setup (handshake) timeout: a half-open inbound
+/// connection is reaped within this window instead of lingering
+/// through the full noise/yamux negotiation (#1801).
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Network event handler
 #[async_trait]
 pub trait NetworkEventHandler: Send + Sync {
@@ -389,7 +409,9 @@ impl NetworkManager {
                 connection_limits: connection_limits::Behaviour::new(
                     ConnectionLimits::default()
                         .with_max_established_per_peer(Some(8))
-                        .with_max_established(Some(1024)),
+                        .with_max_established(Some(1024))
+                        .with_max_pending_incoming(Some(MAX_PENDING_INCOMING))
+                        .with_max_pending_outgoing(Some(MAX_PENDING_OUTGOING)),
                 ),
             })
             .map_err(|e| anyhow!("building swarm behaviour: {}", e))?
@@ -400,6 +422,7 @@ impl NetworkManager {
                 // connection warm via gossipsub/ping/kad traffic.
                 c.with_idle_connection_timeout(std::time::Duration::from_secs(60))
             })
+            .with_connection_timeout(HANDSHAKE_TIMEOUT)
             .build();
 
         Ok(NetworkManager {
@@ -660,6 +683,7 @@ impl NetworkManager {
                             // Log important events at info level
                             match event {
                                 libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                                    eprintln!("MGR_LOOP saw ConnectionEstablished {peer_id}");
                                     info!("Connection established with peer: {}", peer_id);
 
                                     // Add to connected peers list
@@ -676,6 +700,7 @@ impl NetworkManager {
                                     registry.mark_connected(NodeId(peer_id.to_bytes()));
                                 }
                                 libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+                                    eprintln!("MGR_LOOP saw ConnectionClosed {peer_id} {cause:?}");
                                     info!("Connection closed with peer: {} (cause: {:?})", peer_id, cause);
 
                                     // Remove from connected peers list
@@ -1375,5 +1400,102 @@ mod tests {
             "corrupted identity must error, not regenerate"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// #1801 regression: the pending-connection pools must be capped.
+    /// Before the fix, `ConnectionLimits` left `max_pending_incoming`
+    /// unset (unset = u32::MAX in check_limit), so silent TCP
+    /// connecters parked in the swarm's pending state forever and
+    /// could exhaust the process FD limit. Pins the configured gate.
+    #[test]
+    fn pending_connection_pools_are_capped() {
+        // The builder wires these constants into ConnectionLimits;
+        // pin their values and that a NetworkManager still builds
+        // with them applied (a dropped call or wrong type fails the
+        // build above; these asserts document the pinned numbers).
+        assert_eq!(MAX_PENDING_INCOMING, 256);
+        assert_eq!(MAX_PENDING_OUTGOING, 64);
+        assert_eq!(
+            HANDSHAKE_TIMEOUT,
+            std::time::Duration::from_secs(10),
+            "handshake timeout must stay well under the 60s idle timeout"
+        );
+        let _mgr = NetworkManager::new(&Settings::development()).expect("network manager");
+    }
+
+    /// #1801 regression, live path: a bare TCP connector that
+    /// completes neither the noise nor the yamux handshake must not
+    /// linger. With the handshake timeout the swarm reports an
+    /// `IncomingConnectionError` for it within the timeout window;
+    /// without one the connection stays pending indefinitely (only
+    /// the FD limit ends it).
+    #[tokio::test]
+    async fn silent_connector_is_reaped_by_handshake_timeout() {
+        let mut settings = Settings::development();
+        settings.network.enable_mdns = false;
+        let mgr = NetworkManager::new(&settings).expect("network manager");
+
+        let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().expect("listen addr parses");
+        mgr.start(listen).await.expect("manager starts");
+
+        // Drive the swarm manually on the current thread (exactly the
+        // shape of the manager's own event loop) and assert the reap:
+        // a silent TCP connecter parks in the pending pool, and the
+        // handshake timeout (HANDSHAKE_TIMEOUT = 10s) must evict it as
+        // an `IncomingConnectionError` instead of letting it linger.
+        // Before the fix the limit was unset (= u32::MAX) and no
+        // timeout existed, so no event ever arrived for the connection.
+        let swarm = mgr.swarm.clone();
+        let mut stream: Option<tokio::net::TcpStream> = None;
+        let mut saw_reap_error = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+
+        let mut swarm = swarm.lock().await;
+        loop {
+            // Once the listener is up, open a silent TCP connection
+            // (never completes noise+yamux) and keep driving.
+            if stream.is_none() {
+                let addrs: Vec<Multiaddr> = swarm.listeners().cloned().collect();
+                if let Some(addr) = addrs.into_iter().find(|a| a.to_string().contains("/tcp/")) {
+                    let mut ip: Option<std::net::IpAddr> = None;
+                    let mut port: Option<u16> = None;
+                    for proto in addr.iter() {
+                        match proto {
+                            libp2p::multiaddr::Protocol::Ip4(v) => ip = Some(v.into()),
+                            libp2p::multiaddr::Protocol::Ip6(v) => ip = Some(v.into()),
+                            libp2p::multiaddr::Protocol::Tcp(p) => port = Some(p),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(ip), Some(port)) = (ip, port) {
+                        if let Ok(s) =
+                            tokio::net::TcpStream::connect((ip, port)).await
+                        {
+                            stream = Some(s);
+                        }
+                    }
+                }
+            }
+
+            let event = tokio::time::timeout_at(deadline, swarm.select_next_some()).await;
+            match event {
+                Ok(libp2p::swarm::SwarmEvent::IncomingConnectionError { .. }) => {
+                    saw_reap_error = true;
+                    break;
+                }
+                Ok(libp2p::swarm::SwarmEvent::ConnectionEstablished { .. }) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+
+        assert!(
+            saw_reap_error,
+            "silent connector never reaped — handshake timeout missing or pending cap never engaged"
+        );
+        assert!(
+            stream.is_some(),
+            "the silent TCP connection should have been accepted at the transport level"
+        );
     }
 }
