@@ -82,6 +82,15 @@ pub mod discriminators {
     /// `deposit_note`: shields a token into a note whose leaf commits the
     /// asset as `mint_to_asset(mint)`, not the raw mint bytes.
     pub const DEPOSIT_NOTE_SPL: [u8; 8] = [244, 219, 167, 106, 7, 120, 254, 253];
+    /// `sha256("global:init_asset_vault")[..8]`. Creates the per-asset
+    /// `AssetConfig` + vault token-account pair (#779). Upgrade-authority signed.
+    pub const INIT_ASSET_VAULT: [u8; 8] = [178, 96, 79, 76, 25, 81, 167, 109];
+    /// `sha256("global:set_asset_deposit_cap")[..8]`. Opens/raises/lowers the
+    /// per-asset TVL ceiling, mirroring native `set_deposit_cap` (#779).
+    pub const SET_ASSET_DEPOSIT_CAP: [u8; 8] = [209, 129, 220, 235, 236, 193, 22, 135];
+    /// `sha256("global:set_min_token_stake")[..8]`. Sets the registry-wide
+    /// minimum SPL stake so the token price can be tracked (#237).
+    pub const SET_MIN_TOKEN_STAKE: [u8; 8] = [13, 125, 2, 121, 78, 212, 10, 46];
     /// `sha256("global:initialize_merkle_tree")[..8]` (#350). One-time,
     /// upgrade-authority-gated tree account creation.
     #[allow(dead_code)]
@@ -927,6 +936,171 @@ pub fn derive_associated_token_address(
     .0
 }
 
+// ---------------------------------------------------------------------------
+// SPL multi-asset client builders (#779 / #237)
+//
+// The program implements `init_asset_vault`, `set_asset_deposit_cap`,
+// `set_min_token_stake` and `deposit_note_spl`, but the off-chain client only
+// had `DEPOSIT_NOTE_SPL` — so wallets and the CLI could not shield USDC/USDT at
+// all. The builders below close that gap. Account order for each instruction
+// mirrors the matching `#[derive(Accounts)]` struct in
+// `programs/paraloom/src/lib.rs` exactly; a mismatch is a silent failure at
+// runtime, so each builder is pinned by a unit test asserting every pubkey.
+// ---------------------------------------------------------------------------
+
+/// Derive the per-asset config PDA for `mint` (`seeds = [b"asset_config", mint]`).
+///
+/// `AssetConfig` carries the running TVL, the deposit cap and the vault bump —
+/// the SPL mirror of the native `BridgeState` deposit accounting. It is created
+/// by [`create_init_asset_vault_instruction`] and mutated by
+/// [`create_set_asset_deposit_cap_instruction`] and `deposit_note_spl`.
+pub fn derive_asset_config(program_id: &Pubkey, mint: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"asset_config", mint.as_ref()], program_id)
+}
+
+/// Create the `init_asset_vault` instruction.
+///
+/// Upgrade-authority gated (`program_data` + `check_upgrade_authority`).
+/// Creates the per-asset vault token account (owned by the shared
+/// `asset_vault_authority`) and the `AssetConfig` PDA, with the deposit cap
+/// **closed at 0** — the fail-closed default. Callers must follow this with
+/// [`create_set_asset_deposit_cap_instruction`] to open deposits.
+///
+/// `rent` and `system_program` are required because the vault is a fresh
+/// account; both are read-only.
+pub fn create_init_asset_vault_instruction(
+    program_id: &Pubkey,
+    authority: &Pubkey,
+    mint: &Pubkey,
+    token_program: &Pubkey,
+    program_data: &Pubkey,
+) -> Instruction {
+    let (asset_vault, _) = derive_asset_vault(program_id, mint);
+    let (asset_vault_authority, _) = derive_asset_vault_authority(program_id);
+    let (asset_config, _) = derive_asset_config(program_id, mint);
+
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*authority, true),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(asset_vault, false),
+            AccountMeta::new_readonly(asset_vault_authority, false),
+            AccountMeta::new(asset_config, false),
+            AccountMeta::new_readonly(*program_data, false),
+            AccountMeta::new_readonly(*token_program, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(RENT_SYSVAR_ID, false),
+        ],
+        data: discriminators::INIT_ASSET_VAULT.to_vec(),
+    }
+}
+
+/// Create the `set_asset_deposit_cap` instruction.
+///
+/// Upgrade-authority gated, exactly like the native `set_deposit_cap`. Sets the
+/// maximum the vault's *live* token balance may reach via deposits; `0` keeps
+/// the pool closed. The on-chain handler compares against the vault balance
+/// before moving funds, so this cap is the SPL loss ceiling.
+pub fn create_set_asset_deposit_cap_instruction(
+    program_id: &Pubkey,
+    authority: &Pubkey,
+    mint: &Pubkey,
+    program_data: &Pubkey,
+    new_cap: u64,
+) -> Instruction {
+    let (asset_config, _) = derive_asset_config(program_id, mint);
+
+    // A bare `u64` arg, not a borsh struct — matches `set_deposit_cap` and the
+    // Anchor-generated `instruction::SetAssetDepositCap { new_cap }.data()`.
+    let mut instruction_data = discriminators::SET_ASSET_DEPOSIT_CAP.to_vec();
+    instruction_data.extend_from_slice(&new_cap.to_le_bytes());
+
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(asset_config, false),
+            AccountMeta::new(*authority, true),
+            AccountMeta::new_readonly(*program_data, false),
+        ],
+        data: instruction_data,
+    }
+}
+
+/// Create the `set_min_token_stake` instruction.
+///
+/// Gated on the registry authority (`validator_registry` has_one authority).
+/// Raises/lowers the registry-wide minimum SPL stake; the handler updates the
+/// counter so the token price can be tracked without a second transaction.
+pub fn create_set_min_token_stake_instruction(
+    program_id: &Pubkey,
+    authority: &Pubkey,
+    new_min: u64,
+) -> Instruction {
+    let (validator_registry, _) =
+        Pubkey::find_program_address(&[b"validator_registry"], program_id);
+
+    let mut instruction_data = discriminators::SET_MIN_TOKEN_STAKE.to_vec();
+    instruction_data.extend_from_slice(&new_min.to_le_bytes());
+
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(validator_registry, false),
+            AccountMeta::new(*authority, true),
+        ],
+        data: instruction_data,
+    }
+}
+
+/// Create the `deposit_note_spl` instruction.
+///
+/// Permissionless: the depositor moves their own SPL tokens into the per-asset
+/// vault and the program appends the note commitment on-chain — the SPL twin of
+/// [`create_deposit_note_instruction`]. The handler rejects deposits that would
+/// push the vault past its `AssetConfig` cap, so a missing
+/// [`create_set_asset_deposit_cap_instruction`] makes every deposit fail closed.
+pub fn create_deposit_note_spl_instruction(
+    program_id: &Pubkey,
+    depositor: &Pubkey,
+    mint: &Pubkey,
+    depositor_token_account: &Pubkey,
+    token_program: &Pubkey,
+    amount: u64,
+    pubkey: [u8; 32],
+    blinding: [u8; 32],
+) -> Result<Instruction> {
+    let (bridge_state_pda, _) = derive_bridge_state(program_id);
+    let (asset_config, _) = derive_asset_config(program_id, mint);
+    let (asset_vault, _) = derive_asset_vault(program_id, mint);
+    let (merkle_tree_pda, _) = derive_merkle_tree(program_id);
+
+    let data = DepositNoteInstructionData {
+        amount,
+        pubkey,
+        blinding,
+    };
+    let mut instruction_data = discriminators::DEPOSIT_NOTE_SPL.to_vec();
+    instruction_data.extend_from_slice(
+        &borsh::to_vec(&data).map_err(|e| BridgeError::Serialization(e.to_string()))?,
+    );
+
+    Ok(Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(bridge_state_pda, false),
+            AccountMeta::new(asset_config, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(asset_vault, false),
+            AccountMeta::new(*depositor_token_account, false),
+            AccountMeta::new(merkle_tree_pda, false),
+            AccountMeta::new(*depositor, true),
+            AccountMeta::new_readonly(*token_program, false),
+        ],
+        data: instruction_data,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,4 +1485,213 @@ mod tests {
         assert!(!ix.accounts[6].is_writable);
         assert_eq!(&ix.data[..8], &discriminators::WITHDRAW_UNBONDED_STAKE);
     }
+    // ---- SPL multi-asset builders (#779 / #237) -------------------------
+    //
+    // Account order is what the runtime actually validates: a pubkey in the
+    // wrong slot passes compilation and fails on-chain. These tests pin every
+    // slot against the `#[derive(Accounts)]` structs in the program.
+
+    #[test]
+    fn derive_asset_config_matches_program_seeds() {
+        let program_id = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let (config, bump) = derive_asset_config(&program_id, &mint);
+        let (expected, expected_bump) =
+            Pubkey::find_program_address(&[b"asset_config", mint.as_ref()], &program_id);
+        assert_eq!(config, expected);
+        assert_eq!(bump, expected_bump);
+    }
+
+    #[test]
+    fn init_asset_vault_account_order_is_pinned() {
+        let program_id = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let token_program = Pubkey::new_unique();
+        let program_data = Pubkey::new_unique();
+
+        let ix = create_init_asset_vault_instruction(
+            &program_id, &authority, &mint, &token_program, &program_data,
+        );
+
+        assert_eq!(ix.program_id, program_id);
+        assert_eq!(&ix.data[..8], &discriminators::INIT_ASSET_VAULT);
+        // No args: the discriminator is the whole payload.
+        assert_eq!(ix.data.len(), 8);
+
+        assert_eq!(ix.accounts[0].pubkey, authority);
+        assert!(ix.accounts[0].is_signer);
+        assert!(ix.accounts[0].is_writable);
+
+        assert_eq!(ix.accounts[1].pubkey, mint);
+        assert!(!ix.accounts[1].is_writable, "mint is read-only");
+
+        assert_eq!(ix.accounts[2].pubkey, derive_asset_vault(&program_id, &mint).0);
+        assert!(ix.accounts[2].is_writable, "vault is created here");
+
+        assert_eq!(
+            ix.accounts[3].pubkey,
+            derive_asset_vault_authority(&program_id).0
+        );
+        assert!(!ix.accounts[3].is_writable);
+
+        assert_eq!(ix.accounts[4].pubkey, derive_asset_config(&program_id, &mint).0);
+        assert!(ix.accounts[4].is_writable, "config is created here");
+
+        assert_eq!(ix.accounts[5].pubkey, program_data);
+        assert!(!ix.accounts[5].is_writable);
+        assert_eq!(ix.accounts[6].pubkey, token_program);
+        assert!(!ix.accounts[6].is_writable);
+        assert_eq!(ix.accounts[7].pubkey, SYSTEM_PROGRAM_ID);
+        assert!(!ix.accounts[7].is_writable);
+        assert_eq!(ix.accounts[8].pubkey, RENT_SYSVAR_ID);
+        assert!(!ix.accounts[8].is_writable);
+        assert_eq!(ix.accounts.len(), 9);
+    }
+
+    #[test]
+    fn set_asset_deposit_cap_encodes_u64_le() {
+        let program_id = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let program_data = Pubkey::new_unique();
+
+        let ix = create_set_asset_deposit_cap_instruction(
+            &program_id, &authority, &mint, &program_data, 1_234_567,
+        );
+
+        assert_eq!(&ix.data[..8], &discriminators::SET_ASSET_DEPOSIT_CAP);
+        assert_eq!(ix.data.len(), 16, "8-byte discriminator + u64");
+        // Bare u64 little-endian, matching `set_deposit_cap`.
+        assert_eq!(&ix.data[8..], &1_234_567u64.to_le_bytes());
+
+        assert_eq!(ix.accounts[0].pubkey, derive_asset_config(&program_id, &mint).0);
+        assert!(ix.accounts[0].is_writable);
+        assert_eq!(ix.accounts[1].pubkey, authority);
+        assert!(ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, program_data);
+        assert!(!ix.accounts[2].is_writable);
+    }
+
+    #[test]
+    fn set_min_token_stake_targets_registry() {
+        let program_id = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+
+        let ix = create_set_min_token_stake_instruction(&program_id, &authority, 42);
+
+        assert_eq!(&ix.data[..8], &discriminators::SET_MIN_TOKEN_STAKE);
+        assert_eq!(&ix.data[8..], &42u64.to_le_bytes());
+        assert_eq!(
+            ix.accounts[0].pubkey,
+            derive_validator_registry(&program_id).0
+        );
+        assert!(ix.accounts[0].is_writable);
+        assert_eq!(ix.accounts[1].pubkey, authority);
+        assert!(ix.accounts[1].is_signer);
+    }
+
+    #[test]
+    fn deposit_note_spl_account_order_is_pinned() {
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let depositor_token = Pubkey::new_unique();
+        let token_program = Pubkey::new_unique();
+        let pubkey = [7u8; 32];
+        let blinding = [9u8; 32];
+
+        let ix = create_deposit_note_spl_instruction(
+            &program_id,
+            &depositor,
+            &mint,
+            &depositor_token,
+            &token_program,
+            1_000,
+            pubkey,
+            blinding,
+        )
+        .expect("serialization must not fail");
+
+        assert_eq!(&ix.data[..8], &discriminators::DEPOSIT_NOTE_SPL);
+
+        let (bridge_state, _) = derive_bridge_state(&program_id);
+        assert_eq!(ix.accounts[0].pubkey, bridge_state);
+        assert!(!ix.accounts[0].is_writable, "paused flag is read-only here");
+
+        assert_eq!(ix.accounts[1].pubkey, derive_asset_config(&program_id, &mint).0);
+        assert!(ix.accounts[1].is_writable, "asset_config tracks TVL");
+
+        assert_eq!(ix.accounts[2].pubkey, mint);
+        assert!(!ix.accounts[2].is_writable);
+
+        assert_eq!(ix.accounts[3].pubkey, derive_asset_vault(&program_id, &mint).0);
+        assert!(ix.accounts[3].is_writable);
+
+        assert_eq!(ix.accounts[4].pubkey, depositor_token);
+        assert!(ix.accounts[4].is_writable);
+        assert!(!ix.accounts[4].is_signer);
+
+        assert_eq!(ix.accounts[5].pubkey, derive_merkle_tree(&program_id).0);
+        assert!(ix.accounts[5].is_writable);
+
+        assert_eq!(ix.accounts[6].pubkey, depositor);
+        assert!(ix.accounts[6].is_signer);
+
+        assert_eq!(ix.accounts[7].pubkey, token_program);
+        assert!(!ix.accounts[7].is_writable);
+        assert_eq!(ix.accounts.len(), 8);
+    }
+
+    #[test]
+    fn deposit_note_spl_payload_carries_note_fields() {
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let token_account = Pubkey::new_unique();
+        let token_program = Pubkey::new_unique();
+
+        let ix = create_deposit_note_spl_instruction(
+            &program_id, &depositor, &mint, &token_account, &token_program,
+            5_000, [1u8; 32], [2u8; 32],
+        )
+        .expect("serialization must not fail");
+
+        // discriminator + borsh(DepositNoteInstructionData)
+        let payload = DepositNoteInstructionData {
+            amount: 5_000,
+            pubkey: [1u8; 32],
+            blinding: [2u8; 32],
+        };
+        let mut expected = discriminators::DEPOSIT_NOTE_SPL.to_vec();
+        expected.extend_from_slice(&borsh::to_vec(&payload).unwrap());
+        assert_eq!(ix.data, expected);
+    }
+
+    #[test]
+    fn spl_and_native_deposit_builders_share_the_note_encoding() {
+        // The SPL path must reuse the exact same note payload as the native one,
+        // otherwise the program appends a commitment the wallet cannot recompute.
+        let program_id = Pubkey::new_unique();
+        let who = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let ta = Pubkey::new_unique();
+        let tp = Pubkey::new_unique();
+        let note = ([3u8; 32], [4u8; 32]);
+
+        let spl = create_deposit_note_spl_instruction(
+            &program_id, &who, &mint, &ta, &tp, 777, note.0, note.1,
+        )
+        .unwrap();
+        let native =
+            create_deposit_note_instruction(&program_id, &who, &ta, 777, note.0, note.1)
+                .unwrap();
+
+        assert_eq!(
+            &spl.data[8..],
+            &native.data[8..],
+            "note payload must be byte-identical across paths"
+        );
+    }
+
 }
