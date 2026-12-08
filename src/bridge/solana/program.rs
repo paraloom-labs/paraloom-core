@@ -49,6 +49,13 @@ pub struct ProgramInterface {
 }
 
 impl ProgramInterface {
+    /// The RPC backend behind this interface, so sibling bridge modules can
+    /// read accounts (e.g. a mint's owner program for co-sign settlement,
+    /// #1764) without constructing a second client.
+    pub fn rpc(&self) -> &Arc<dyn BridgeRpc> {
+        &self.rpc
+    }
+
     /// Create new program interface using the supplied RPC backend.
     pub fn new(config: BridgeConfig, rpc: Arc<dyn BridgeRpc>) -> Result<Self> {
         let program_id = config

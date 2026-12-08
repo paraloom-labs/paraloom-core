@@ -55,6 +55,13 @@ pub struct SolanaBridge {
 }
 
 impl SolanaBridge {
+    /// The RPC backend, for callers outside this module that need account
+    /// reads (e.g. resolving a mint's owner program before a co-sign
+    /// settlement, #1764).
+    pub fn rpc(&self) -> &Arc<dyn BridgeRpc> {
+        self.program.rpc()
+    }
+
     /// Create a new Solana bridge
     pub fn new(
         config: BridgeConfig,

@@ -62,6 +62,13 @@ impl Bridge {
         Ok(())
     }
 
+    /// The RPC backend behind the Solana bridge, once initialised. Used to
+    /// read accounts needed before a co-sign settlement (e.g. resolving a
+    /// mint's owner token program, #1764).
+    pub fn solana_rpc(&self) -> Option<&Arc<dyn solana::rpc::BridgeRpc>> {
+        self.solana_bridge.as_ref().map(|b| b.rpc())
+    }
+
     /// Start bridge services (event listener, etc.)
     pub async fn start(&mut self) -> Result<()> {
         if let Some(ref mut bridge) = self.solana_bridge {
