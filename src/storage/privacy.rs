@@ -23,8 +23,9 @@
 //! so a missed write costs at most a one-time recomputation rather
 //! than data loss. Documented as such in #59 and preserved here.
 
-use crate::privacy::types::{AssetId, Commitment, Nullifier, NATIVE_SOL_ASSET};
+use crate::privacy::types::{AssetId, Commitment, Note, Nullifier, NATIVE_SOL_ASSET};
 use anyhow::{anyhow, Result};
+use hex;
 use log::info;
 use rocksdb::{ColumnFamilyDescriptor, Options, WriteOptions, DB};
 use std::collections::HashMap;
@@ -53,6 +54,13 @@ const CF_POOL_STATE: &str = "pool_state";
 /// it stays under the legacy `total_supply` key so pools predating
 /// multi-asset support load with no migration.
 const SUPPLY_PREFIX: &[u8] = b"supply:";
+
+/// Key under which the full [`Note`] cache lives in `CF_POOL_STATE`
+/// (#1793): a JSON map of commitment hex → Note. The tree and supplies are
+/// derivable per-asset without the note bodies, but `get_note` serves the
+/// re-indexed note to consumers after a restart, and nothing else persisted
+/// them — the in-memory notes map reset to empty on every restart.
+const NOTE_STORE_KEY: &[u8] = b"note_store";
 
 /// Build the `CF_POOL_STATE` key for a non-native asset's supply.
 fn asset_supply_key(asset_id: &AssetId) -> Vec<u8> {
@@ -486,6 +494,65 @@ impl PrivacyStorage {
                 Ok(Some(arr))
             }
             None => Ok(None),
+        }
+    }
+
+    // ========== Note cache (#1793) ==========
+
+    /// Store the full note cache (commitment → Note) as one JSON value.
+    ///
+    /// Durability-critical like the supply counters: these notes are the
+    /// only re-indexable record of a pre-restart deposit, because the
+    /// listener resumes after the persisted scan cursor and never
+    /// re-fetches them from chain.
+    pub fn set_note_store(&self, notes: &HashMap<Commitment, Note>) -> Result<()> {
+        let cf = self
+            .db
+            .cf_handle(CF_POOL_STATE)
+            .ok_or_else(|| anyhow!("Pool state CF not found"))?;
+
+        let encoded: HashMap<String, Note> = notes
+            .iter()
+            .map(|(c, note)| (hex::encode(c.as_bytes()), note.clone()))
+            .collect();
+        let bytes = serde_json::to_vec(&encoded)?;
+        self.db.put_cf_opt(cf, NOTE_STORE_KEY, bytes, &durable_write_options())?;
+        Ok(())
+    }
+
+    /// Load the full note cache. A missing or unparsable store is
+    /// recoverable (an empty cache), not fatal — same policy as the
+    /// persisted scan cursor.
+    pub fn get_note_store(&self) -> Result<HashMap<Commitment, Note>> {
+        let cf = self
+            .db
+            .cf_handle(CF_POOL_STATE)
+            .ok_or_else(|| anyhow!("Pool state CF not found"))?;
+
+        match self.db.get_cf(cf, NOTE_STORE_KEY)? {
+            None => Ok(HashMap::new()),
+            Some(bytes) => match serde_json::from_slice::<HashMap<String, Note>>(&bytes) {
+                Ok(encoded) => {
+                    let mut notes = HashMap::with_capacity(encoded.len());
+                    for (key, note) in encoded {
+                        match hex::decode(&key) {
+                            Ok(raw) if raw.len() == 32 => {
+                                let mut c = [0u8; 32];
+                                c.copy_from_slice(&raw);
+                                notes.insert(Commitment::from_bytes(c), note);
+                            }
+                            _ => {
+                                log::warn!("skipping unparsable note-store key {key:?}");
+                            }
+                        }
+                    }
+                    Ok(notes)
+                }
+                Err(e) => {
+                    log::warn!("unparsable note store ({e}); starting from an empty cache");
+                    Ok(HashMap::new())
+                }
+            },
         }
     }
 

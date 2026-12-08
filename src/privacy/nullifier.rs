@@ -26,8 +26,12 @@ impl NullifierSet {
         }
     }
 
-    /// Create a nullifier set with persistent storage
-    pub async fn with_storage(storage: Arc<PrivacyStorage>) -> Result<Self, anyhow::Error> {
+    /// Create a nullifier set with persistent storage (sync variant).
+    ///
+    /// The load is a plain synchronous RocksDB read; see
+    /// [`MerkleTree::with_storage_sync`](crate::privacy::merkle::MerkleTree::with_storage_sync)
+    /// for why a sync constructor exists.
+    pub fn with_storage_sync(storage: Arc<PrivacyStorage>) -> Result<Self, anyhow::Error> {
         // Load existing nullifiers from storage
         let nullifiers_vec = storage.get_all_nullifiers()?;
         let nullifiers_set: HashSet<Nullifier> = nullifiers_vec.into_iter().collect();

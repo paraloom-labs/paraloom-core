@@ -60,13 +60,17 @@ impl ShieldedPool {
         }
     }
 
-    /// Create a shielded pool with persistent storage
-    pub async fn with_storage(storage: Arc<PrivacyStorage>) -> Result<Self> {
+    /// Create a shielded pool with persistent storage (sync variant).
+    ///
+    /// Every load here is a synchronous RocksDB read; this mirrors
+    /// [`with_storage`](Self::with_storage) for sync call sites such as
+    /// `Node::new` (#1793).
+    pub fn with_storage_sync(storage: Arc<PrivacyStorage>) -> Result<Self> {
         // Load Merkle tree from storage
-        let commitment_tree = MerkleTree::with_storage(storage.clone()).await?;
+        let commitment_tree = MerkleTree::with_storage_sync(storage.clone())?;
 
         // Load nullifier set from storage
-        let nullifier_set = NullifierSet::with_storage(storage.clone()).await?;
+        let nullifier_set = NullifierSet::with_storage_sync(storage.clone())?;
 
         // Load per-asset supplies from storage (native SOL + any SPL assets)
         let supplies = storage.get_all_asset_supplies()?;
@@ -76,11 +80,17 @@ impl ShieldedPool {
         // recognised after one.
         let deposited: HashSet<Commitment> = storage.get_all_commitments()?.into_iter().collect();
 
+        // Reload the note cache so `get_note` still serves pre-restart
+        // notes (#1793): the listener resumes after its persisted scan
+        // cursor and never re-fetches those deposits, so this cache is
+        // the only re-indexable copy.
+        let notes = storage.get_note_store()?;
+
         Ok(ShieldedPool {
             commitment_tree,
             nullifier_set,
             deposited: Arc::new(RwLock::new(deposited)),
-            notes: Arc::new(RwLock::new(HashMap::new())),
+            notes: Arc::new(RwLock::new(notes)),
             supplies: Arc::new(RwLock::new(supplies)),
             storage: Some(storage),
         })
@@ -149,16 +159,21 @@ impl ShieldedPool {
 
         // Store note
         let mut notes = self.notes.write().await;
-        notes.insert(commitment.clone(), note);
+        notes.insert(commitment.clone(), note.clone());
 
         // Credit this asset's supply
         let mut supplies = self.supplies.write().await;
         let supply = supplies.entry(asset_id).or_insert(0);
         *supply += amount;
 
-        // Persist the asset's supply to storage if available
+        // Persist the asset's supply and the note cache to storage if
+        // available. The note cache is durability-critical (#1793): the
+        // deposit listener resumes after its persisted scan cursor and
+        // never re-fetches this deposit, so a cache entry lost with the
+        // process is lost for good.
         if let Some(storage) = &self.storage {
             storage.set_asset_supply(&asset_id, *supply)?;
+            storage.set_note_store(&notes)?;
         }
 
         Ok(commitment)
@@ -322,7 +337,7 @@ mod tests {
 
         let commitment = {
             let storage = Arc::new(PrivacyStorage::open(&db).unwrap());
-            let pool = ShieldedPool::with_storage(storage).await.unwrap();
+            let pool = ShieldedPool::with_storage_sync(storage).unwrap();
             let c = pool.deposit(note.clone(), 1_000).await.unwrap();
             assert_eq!(pool.total_supply().await, 1_000);
             c
@@ -330,7 +345,7 @@ mod tests {
 
         // Reopen from the same database, as a restarted node does.
         let storage = Arc::new(PrivacyStorage::open(&db).unwrap());
-        let pool = ShieldedPool::with_storage(storage).await.unwrap();
+        let pool = ShieldedPool::with_storage_sync(storage).unwrap();
         assert_eq!(
             pool.total_supply().await,
             1_000,
