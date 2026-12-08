@@ -170,11 +170,16 @@ impl LeaderSelector {
     /// # Returns
     /// Selected leader's NodeId
     pub fn select_leader(&self, seed: &[u8]) -> Result<NodeId> {
-        let active_validators: Vec<_> = self.validators.values().filter(|v| v.is_active).collect();
+        let mut active_validators: Vec<_> =
+            self.validators.values().filter(|v| v.is_active).collect();
 
         if active_validators.is_empty() {
             return Err(anyhow!("No active validators available"));
         }
+
+        // Canonical order by NodeId bytes so all nodes iterate active_validators
+        // identically regardless of HashMap RandomState or insertion order (#1792).
+        active_validators.sort_by(|a, b| a.node_id.0.cmp(&b.node_id.0));
 
         // Calculate total weight
         let total_weight: u128 = active_validators.iter().map(|v| v.selection_weight()).sum();
@@ -188,7 +193,7 @@ impl LeaderSelector {
 
         // Select validator based on weighted random
         let mut cumulative_weight = 0u128;
-        for validator in active_validators {
+        for validator in &active_validators {
             cumulative_weight += validator.selection_weight();
             if random_value < cumulative_weight {
                 log::debug!(
@@ -201,11 +206,8 @@ impl LeaderSelector {
             }
         }
 
-        // Fallback to last validator (should never happen due to cumulative math)
-        Ok(self
-            .validators
-            .values()
-            .filter(|v| v.is_active)
+        // Fallback to last canonically ordered active validator (unreachable due to cumulative math)
+        Ok(active_validators
             .last()
             .ok_or_else(|| anyhow!("No active validators"))?
             .node_id
@@ -246,7 +248,11 @@ impl LeaderSelector {
             .cloned()
             .collect();
 
-        validators.sort_by_key(|b| std::cmp::Reverse(b.selection_weight()));
+        validators.sort_by(|a, b| {
+            b.selection_weight()
+                .cmp(&a.selection_weight())
+                .then_with(|| a.node_id.0.cmp(&b.node_id.0))
+        });
         validators
     }
 
@@ -491,5 +497,41 @@ mod tests {
         selector.unregister_validator(&NodeId(vec![1]));
 
         assert_eq!(selector.active_validator_count(), 1);
+    }
+
+    #[test]
+    fn test_select_leader_deterministic_across_instances_and_insertion_orders() {
+        let validators = vec![
+            ValidatorInfo::new(NodeId(vec![10, 1]), 10_000_000_000, 1000),
+            ValidatorInfo::new(NodeId(vec![2, 9]), 25_000_000_000, 1500),
+            ValidatorInfo::new(NodeId(vec![7, 3]), 15_000_000_000, 2000),
+            ValidatorInfo::new(NodeId(vec![1, 255]), 30_000_000_000, 1000),
+            ValidatorInfo::new(NodeId(vec![42, 0]), 20_000_000_000, 1200),
+        ];
+
+        let mut selector_forward = LeaderSelector::new();
+        for v in &validators {
+            selector_forward.register_validator(v.clone());
+        }
+
+        let mut selector_reverse = LeaderSelector::new();
+        for v in validators.iter().rev() {
+            selector_reverse.register_validator(v.clone());
+        }
+
+        // Third instance with a different insertion permutation + capacity
+        let mut selector_permuted = LeaderSelector::new();
+        for idx in [3, 0, 4, 1, 2] {
+            selector_permuted.register_validator(validators[idx].clone());
+        }
+
+        for i in 0u64..100 {
+            let seed = format!("round-seed-{}", i);
+            let l1 = selector_forward.select_leader(seed.as_bytes()).unwrap();
+            let l2 = selector_reverse.select_leader(seed.as_bytes()).unwrap();
+            let l3 = selector_permuted.select_leader(seed.as_bytes()).unwrap();
+            assert_eq!(l1, l2, "mismatch between forward and reverse for seed {}", i);
+            assert_eq!(l1, l3, "mismatch between forward and permuted for seed {}", i);
+        }
     }
 }
