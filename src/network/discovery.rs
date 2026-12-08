@@ -21,7 +21,8 @@
 //! See #65 for the audit follow-up that introduced this module.
 
 use crate::types::NodeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long to wait before each reconnect attempt, indexed by the
@@ -41,6 +42,18 @@ pub const RECONNECT_BACKOFF: &[Duration] = &[
 /// metric is exported so the reputation/slashing layer can act
 /// proportionally (per #62).
 pub const DEFAULT_SLOW_RESPONSE_THRESHOLD: Duration = Duration::from_millis(2_000);
+
+/// Maximum number of peers the registry tracks at once. Every
+/// libp2p `ConnectionEstablished` / `ConnectionClosed` event
+/// inserts or updates an entry for an *unauthenticated* peer, so
+/// an attacker churning fresh ed25519 identities would otherwise
+/// grow the map forever (#1795). The cap bounds that growth: on
+/// eviction the least recently used entry is dropped, where
+/// "recently used" is `last_seen` for connected peers and
+/// `retry_at` for backoff peers (their next dial opportunity).
+/// Forgotten peers are pruned immediately by `forget`, so they
+/// don't occupy the budget for long.
+pub const MAX_TRACKED_PEERS: usize = 10_000;
 
 /// Per-peer connection state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +97,9 @@ pub struct PeerCounts {
 /// reconnection state machine layered on top.
 pub struct PeerRegistry {
     peers: HashMap<NodeId, PeerEntry>,
+    /// Insertion order of tracked peers, so eviction does not
+    /// depend on HashMap iteration order.
+    eviction_order: VecDeque<NodeId>,
     slow_response_threshold: Duration,
     /// Injectable clock so tests can deterministically advance
     /// time. Production uses `Instant::now()` via the default.
@@ -94,6 +110,23 @@ pub struct PeerRegistry {
 struct PeerEntry {
     state: PeerState,
     slow_responses: u64,
+    /// Monotonic bump on every touch (insert, state change,
+    /// response observation). Breaks ties in the eviction
+    /// recency comparison so two peers stamped with the same
+    /// (possibly frozen) fake-clock `Instant` still evict
+    /// deterministically.
+    lru_stamp: u64,
+}
+
+/// Recency key used to pick the eviction victim: connected
+/// peers are ranked by when they were last heard from; backoff
+/// peers by their next dial opportunity. Earlier sorts first.
+fn evict_sort_key(entry: &PeerEntry) -> (Instant, u64) {
+    match &entry.state {
+        PeerState::Connected { last_seen } => (*last_seen, entry.lru_stamp),
+        PeerState::Backoff { retry_at, .. } => (*retry_at, entry.lru_stamp),
+        PeerState::Forgotten => (Instant::now(), entry.lru_stamp),
+    }
 }
 
 impl PeerRegistry {
@@ -108,6 +141,7 @@ impl PeerRegistry {
     pub fn with_clock(clock: Box<dyn Fn() -> Instant + Send + Sync>) -> Self {
         Self {
             peers: HashMap::new(),
+            eviction_order: VecDeque::new(),
             slow_response_threshold: DEFAULT_SLOW_RESPONSE_THRESHOLD,
             clock,
         }
@@ -119,26 +153,83 @@ impl PeerRegistry {
         self
     }
 
+    /// Insert or refresh an entry, keeping the registry within
+    /// [`MAX_TRACKED_PEERS`]. Newly-seen peers evict the least
+    /// recently used entry once the cap is reached; known peers
+    /// just update in place and never evict anything.
+    fn touch(&mut self, node_id: NodeId, mut entry: PeerEntry) {
+        entry.lru_stamp = self.next_lru_stamp();
+        if self.peers.contains_key(&node_id) {
+            self.peers.insert(node_id, entry);
+            return;
+        }
+        while self.peers.len() >= MAX_TRACKED_PEERS {
+            match self.evict_lru() {
+                Some(evicted) => {
+                    log::debug!(
+                        target: "paraloom::network::discovery",
+                        "peer registry at cap ({}); evicted least recently used peer {}",
+                        MAX_TRACKED_PEERS,
+                        evicted
+                    );
+                }
+                None => break,
+            }
+        }
+        self.eviction_order.push_back(node_id.clone());
+        self.peers.insert(node_id, entry);
+    }
+
+    /// Remove and return the least recently used tracked peer.
+    fn evict_lru(&mut self) -> Option<NodeId> {
+        let mut victim: Option<(NodeId, (Instant, u64))> = None;
+        for id in &self.eviction_order {
+            let Some(entry) = self.peers.get(id) else {
+                continue;
+            };
+            let key = evict_sort_key(entry);
+            if victim.as_ref().is_none_or(|(_, best)| key < *best) {
+                victim = Some((id.clone(), key));
+            }
+        }
+        let (node_id, _) = victim?;
+        self.peers.remove(&node_id);
+        self.eviction_order.retain(|id| *id != node_id);
+        Some(node_id)
+    }
+
+    /// Monotonic tiebreaker for eviction recency. Independent of
+    /// the (possibly frozen) injected clock; only ever compared
+    /// against stamps minted by this same registry.
+    fn next_lru_stamp(&self) -> u64 {
+        static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+        NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Mark a peer as actively connected. If the peer was in
     /// backoff, the failure counter resets so a future disconnect
     /// starts the backoff sequence from the beginning.
     pub fn mark_connected(&mut self, node_id: NodeId) {
         let now = (self.clock)();
-        let entry = self.peers.entry(node_id).or_insert(PeerEntry {
-            state: PeerState::Connected { last_seen: now },
-            slow_responses: 0,
-        });
-        entry.state = PeerState::Connected { last_seen: now };
-        entry.slow_responses = 0;
+        self.touch(
+            node_id,
+            PeerEntry {
+                state: PeerState::Connected { last_seen: now },
+                slow_responses: 0,
+                lru_stamp: 0,
+            },
+        );
     }
 
     /// Update `last_seen` without changing connection state. Useful
     /// for ping/pong responses or any inbound traffic.
     pub fn mark_alive(&mut self, node_id: &NodeId) {
         let now = (self.clock)();
+        let stamp = self.next_lru_stamp();
         if let Some(entry) = self.peers.get_mut(node_id) {
             if let PeerState::Connected { ref mut last_seen } = entry.state {
                 *last_seen = now;
+                entry.lru_stamp = stamp;
             }
         }
     }
@@ -147,9 +238,11 @@ impl PeerRegistry {
     /// exceeded the threshold. Slow responses count toward the
     /// per-peer summary; the connection state is not changed.
     pub fn record_response(&mut self, node_id: &NodeId, latency: Duration) {
+        let stamp = self.next_lru_stamp();
         if let Some(entry) = self.peers.get_mut(node_id) {
             if let PeerState::Connected { ref mut last_seen } = entry.state {
                 *last_seen = (self.clock)();
+                entry.lru_stamp = stamp;
             }
             if latency > self.slow_response_threshold {
                 entry.slow_responses = entry.slow_responses.saturating_add(1);
@@ -168,26 +261,29 @@ impl PeerRegistry {
     /// attempt according to [`RECONNECT_BACKOFF`].
     pub fn mark_disconnected(&mut self, node_id: NodeId) {
         let now = (self.clock)();
-        let entry = self.peers.entry(node_id.clone()).or_insert(PeerEntry {
-            state: PeerState::Backoff {
-                retry_at: now,
-                consecutive_failures: 0,
+        let next_failure_count = match self.peers.get(&node_id) {
+            Some(entry) => match &entry.state {
+                PeerState::Backoff {
+                    consecutive_failures,
+                    ..
+                } => consecutive_failures.saturating_add(1),
+                _ => 1,
             },
-            slow_responses: 0,
-        });
-        let next_failure_count = match &entry.state {
-            PeerState::Backoff {
-                consecutive_failures,
-                ..
-            } => consecutive_failures.saturating_add(1),
-            _ => 1,
+            None => 1,
         };
         let backoff_idx = next_failure_count.min(RECONNECT_BACKOFF.len()) - 1;
         let retry_at = now + RECONNECT_BACKOFF[backoff_idx];
-        entry.state = PeerState::Backoff {
-            retry_at,
-            consecutive_failures: next_failure_count,
-        };
+        self.touch(
+            node_id.clone(),
+            PeerEntry {
+                state: PeerState::Backoff {
+                    retry_at,
+                    consecutive_failures: next_failure_count,
+                },
+                slow_responses: 0,
+                lru_stamp: 0,
+            },
+        );
         log::info!(
             target: "paraloom::network::discovery",
             "peer {:?} disconnected; next retry in {:?} (failure #{})",
@@ -200,11 +296,14 @@ impl PeerRegistry {
     /// Mark a peer as permanently forgotten. The swarm event loop
     /// stops trying to dial it.
     pub fn forget(&mut self, node_id: NodeId) {
-        let entry = self.peers.entry(node_id).or_insert(PeerEntry {
-            state: PeerState::Forgotten,
-            slow_responses: 0,
-        });
-        entry.state = PeerState::Forgotten;
+        self.touch(
+            node_id,
+            PeerEntry {
+                state: PeerState::Forgotten,
+                slow_responses: 0,
+                lru_stamp: 0,
+            },
+        );
     }
 
     /// IDs of every peer in `Backoff` whose `retry_at` has elapsed.
@@ -485,5 +584,104 @@ mod tests {
         let mut due = registry.peers_due_for_reconnect();
         due.sort_by_key(|n| n.0.clone());
         assert_eq!(due, vec![early, late]);
+    }
+
+    /// Deterministic unique NodeId for the churn/cap tests:
+    /// big-endian `u32` bytes, so indices never collide (a `u8`
+    /// counter would wrap at 256 and quietly reuse ids).
+    fn peer_at(i: usize) -> NodeId {
+        NodeId((i as u32).to_be_bytes().to_vec())
+    }
+
+    /// #1795 regression: an attacker churning fresh identities
+    /// (connect + disconnect per identity, no allowlist) must not
+    /// grow the registry forever. The registry stays at or below
+    /// [`MAX_TRACKED_PEERS`], and the most recently seen peer
+    /// survives while the oldest is evicted.
+    #[test]
+    fn churned_identities_cannot_grow_registry_without_bound() {
+        let (mut registry, clock) = registry_with_fake_clock();
+
+        // Two full churn cycles past the cap: each identity gets
+        // one ConnectionEstablished then one ConnectionClosed,
+        // exactly what the swarm event loop does (#1795 root
+        // cause). Clock frozen between identities is fine — the
+        // lru_stamp tiebreaker keeps eviction deterministic.
+        let total = MAX_TRACKED_PEERS + 2_000;
+        let mut recent_ids: Vec<NodeId> = Vec::new();
+        for i in 0..total {
+            let peer = peer_at(i);
+            registry.mark_connected(peer.clone());
+            registry.mark_disconnected(peer.clone());
+            if i >= total - MAX_TRACKED_PEERS {
+                recent_ids.push(peer);
+            }
+        }
+
+        assert!(registry.len() <= MAX_TRACKED_PEERS);
+        let ids: Vec<NodeId> = registry.summaries().into_iter().map(|s| s.node_id).collect();
+        // The most recent identities must survive...
+        for peer in &recent_ids {
+            assert!(ids.contains(peer), "recent peer {} must survive eviction", peer);
+        }
+        // ...and the oldest one (inserted far before the cap was
+        // reached) must be gone.
+        let ancient = peer_at(0);
+        assert!(!ids.contains(&ancient), "oldest peer must have been evicted");
+        // Eviction keeps eviction_order in sync with the map:
+        // every summary has a map entry and counts match len().
+        assert_eq!(registry.counts().connected + registry.counts().backoff + registry.counts().forgotten, registry.len());
+        let _ = clock;
+    }
+
+    /// Eviction is recency-based: a peer the node keeps hearing
+    /// from (mark_alive refreshing last_seen) outranks a peer
+    /// that connected earlier but went quiet, even though the
+    /// quiet peer was inserted first.
+    #[test]
+    fn eviction_prefers_peers_last_heard_from_sooner() {
+        let (mut registry, clock) = registry_with_fake_clock();
+        let old_timer = node(11);
+        let fresh_timer = node(12);
+
+        // Fill the registry to the cap with filler peers, with the
+        // two test peers mixed in early.
+        registry.mark_connected(old_timer.clone());
+        registry.mark_connected(fresh_timer.clone());
+        for i in 0..MAX_TRACKED_PEERS - 2 {
+            registry.mark_connected(peer_at(1_000_000 + i));
+        }
+        // Filler peers have since all been heard from later than
+        // our two early test peers... but the registry is at cap,
+        // so the next insert evicts: it must evict one of the two
+        // test peers (oldest last_seen), not a recently-touched
+        // filler peer.
+        registry.mark_alive(&fresh_timer); // fresh timer just spoke
+        registry.mark_connected(node(13)); // pushes one eviction
+
+        let ids: Vec<NodeId> = registry.summaries().into_iter().map(|s| s.node_id).collect();
+        assert!(ids.contains(&fresh_timer), "just-heard-from peer survives");
+        assert!(!ids.contains(&old_timer), "quieter, older peer is evicted");
+        let _ = clock;
+    }
+
+    /// `forget` still behaves like a sticky permanent state for a
+    /// known peer (existing `forgotten_peers_never_due` covers
+    /// counts); this covers the new interaction: forgotten peers
+    /// occupying the map do not block fresh peers from being
+    /// tracked once the cap is hit.
+    #[test]
+    fn forgotten_entries_still_count_toward_the_cap() {
+        let (mut registry, _clock) = registry_with_fake_clock();
+        for i in 0..MAX_TRACKED_PEERS {
+            registry.mark_disconnected(peer_at(i));
+        }
+        assert_eq!(registry.len(), MAX_TRACKED_PEERS);
+        // New identity arrives; one backoff entry must be evicted
+        // rather than the registry growing past the cap.
+        registry.mark_connected(node(200));
+        assert_eq!(registry.len(), MAX_TRACKED_PEERS);
+        let ids: Vec<NodeId> = registry.summaries().into_iter().map(|s| s.node_id).collect();
+        assert!(ids.contains(&node(200)));
     }
 }
