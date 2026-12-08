@@ -57,17 +57,13 @@ fn member_root_and_path(leaf: Fr) -> (Fr, Vec<[u8; 32]>) {
 }
 
 /// SHA-256 of `recipient || ext_amount.to_le_bytes()` — the same bytes the
-/// on-chain `transact_ext_data_hash` computes (Solana's `hashv` is SHA-256), so
-/// the fixture's `ext_data_hash` matches what the program derives at
-/// settlement. This lets the on-chain `transact` instruction bind the payout to
-/// its recipient (finding D) while still verifying this fixture proof.
-fn transact_ext_data_hash(recipient: &[u8; 32], ext_amount: i64) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(recipient);
-    hasher.update(ext_amount.to_le_bytes());
-    hasher.finalize().into()
-}
+/// The fixture's `ext_data_hash` is derived by the SAME shared function the
+/// node's verifier and the relayer prover use
+/// (`paraloom::privacy::transact_ext_data_hash`), which is byte-identical to
+/// the on-chain `transact_ext_data_hash` (Solana's `hashv` is SHA-256), so the
+/// fixture matches what the program derives at settlement. This lets the
+/// on-chain `transact` instruction bind the payout to its recipient (finding
+/// D) while still verifying this fixture proof.
 
 fn main() {
     // A spend: one real 1000-unit input at leaf 0 + one zero dummy, two outputs
@@ -81,7 +77,7 @@ fn main() {
     const EXT_AMOUNT: i64 = -500;
     const RECIPIENT: [u8; 32] = [3u8; 32];
     let asset = Fr::from(0u64); // NATIVE_SOL
-    let ext_data_hash = transact_ext_data_hash(&RECIPIENT, EXT_AMOUNT);
+    let ext_data_hash = paraloom::privacy::transact_ext_data_hash(&RECIPIENT, EXT_AMOUNT);
 
     // Real input note.
     let sk0 = Fr::from(51u64);

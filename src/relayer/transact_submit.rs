@@ -186,13 +186,10 @@ pub fn prove_withdraw_to_fresh(
     let oc1 = v3_commit(Fr::from(0u64), note_pubkey, ob1, Fr::from(0u64));
 
     let ext_amount: i64 = -(amount as i64);
-    let ext_data_hash: [u8; 32] = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(recipient);
-        h.update(ext_amount.to_le_bytes());
-        h.finalize().into()
-    };
+    // One shared derivation with the node's verifier and the on-chain
+    // instruction, so the proof's `ext_data_hash` public input is bit-identical
+    // on every side (a per-caller inlined SHA-256 is how sides drift).
+    let ext_data_hash = crate::privacy::proof::transact_ext_data_hash(recipient, ext_amount);
     let public_amount = -Fr::from(amount);
 
     let circuit = TransactCircuitV3 {

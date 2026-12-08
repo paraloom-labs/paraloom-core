@@ -63,13 +63,7 @@ fn member_root_and_path(leaf: Fr) -> (Fr, Vec<[u8; 32]>) {
     (current, path)
 }
 
-fn transact_ext_data_hash(recipient: &[u8; 32], ext_amount: i64) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(recipient);
-    hasher.update(ext_amount.to_le_bytes());
-    hasher.finalize().into()
-}
+use paraloom::privacy::transact_ext_data_hash;
 
 fn main() {
     const IN_AMOUNT: u64 = 1000;

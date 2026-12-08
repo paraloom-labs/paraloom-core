@@ -143,13 +143,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let oc0 = v3_commit(Fr::from(0u64), pk_note, ob0, Fr::from(0u64));
     let oc1 = v3_commit(Fr::from(0u64), pk_note, ob1, Fr::from(0u64));
 
-    let ext_data_hash: [u8; 32] = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(recipient_bytes);
-        h.update(ext_amount.to_le_bytes());
-        h.finalize().into()
-    };
+    // Shared derivation (node verifier + relayer prover + on-chain program
+    // hash the same bytes): no per-caller inlined SHA-256 that can drift.
+    let ext_data_hash = paraloom::privacy::transact_ext_data_hash(&recipient_bytes, ext_amount);
     let public_amount = -Fr::from(AMOUNT);
 
     let circuit = TransactCircuitV3 {
