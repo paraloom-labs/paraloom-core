@@ -594,6 +594,11 @@ pub fn create_transact_instruction(
     instruction_data.extend_from_slice(
         &borsh::to_vec(&data).map_err(|e| BridgeError::Serialization(e.to_string()))?,
     );
+    // #1794: the frozen quorum trailing arg is currently always empty (legacy
+    // wire form) — the leader-side co-sign round has not been taught to
+    // snapshot validator state yet. The slot exists so the arg is part of the
+    // signed bytes when it lands.
+    instruction_data.extend_from_slice(&0u32.to_le_bytes());
 
     let mut accounts = vec![
         AccountMeta::new(bridge_state_pda, false),
@@ -664,6 +669,8 @@ pub fn create_transact_spl_instruction(
     instruction_data.extend_from_slice(
         &borsh::to_vec(&data).map_err(|e| BridgeError::Serialization(e.to_string()))?,
     );
+    // #1794: frozen quorum trailing arg, empty (legacy wire form) for now.
+    instruction_data.extend_from_slice(&0u32.to_le_bytes());
 
     let mut accounts = vec![
         AccountMeta::new(bridge_state_pda, false),

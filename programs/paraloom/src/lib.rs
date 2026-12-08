@@ -300,7 +300,11 @@ pub mod paraloom_program {
         root: [u8; 32],
         ext_amount: i64,
         proof: Vec<u8>,
+        frozen_quorum: Vec<u8>,
     ) -> Result<()> {
+        // Optional trailing arg (#1794): the assembly-time frozen quorum
+        // snapshot. Empty = legacy wire form (live re-derivation).
+        let frozen = quorum::parse_frozen_quorum(&frozen_quorum)?;
         let bridge_state = &mut ctx.accounts.bridge_state;
 
         require!(!bridge_state.paused, BridgeError::BridgePaused);
@@ -375,6 +379,7 @@ pub mod paraloom_program {
                 0
             },
             ctx.remaining_accounts,
+            frozen.as_ref(),
         )?;
 
         // Verify the v3 Groth16 proof against the eight public inputs, in the
@@ -529,7 +534,11 @@ pub mod paraloom_program {
         root: [u8; 32],
         ext_amount: i64,
         proof: Vec<u8>,
+        frozen_quorum: Vec<u8>,
     ) -> Result<()> {
+        // Optional trailing arg (#1794): the assembly-time frozen quorum
+        // snapshot. Empty = legacy wire form (live re-derivation).
+        let frozen = quorum::parse_frozen_quorum(&frozen_quorum)?;
         let bridge_state = &mut ctx.accounts.bridge_state;
 
         require!(!bridge_state.paused, BridgeError::BridgePaused);
@@ -587,6 +596,7 @@ pub mod paraloom_program {
                 0
             },
             ctx.remaining_accounts,
+            frozen.as_ref(),
         )?;
 
         require!(
@@ -2916,4 +2926,7 @@ pub enum BridgeError {
 
     #[msg("Registry reset rebuilt fewer active validators than the caller declared (incomplete remaining_accounts list)")]
     RegistryResetCountMismatch,
+
+    #[msg("Frozen quorum metadata (#1794) is malformed: bad lengths or trailing bytes")]
+    FrozenQuorumMalformed,
 }

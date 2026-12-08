@@ -391,6 +391,7 @@ async fn transact_spl_settles_a_token_withdrawal() {
                 p.extend_from_slice(&fx::SPL_FIXTURE_PROOF_C);
                 p
             },
+            frozen_quorum: Vec::new(),
         }
         .data(),
         accounts: {
