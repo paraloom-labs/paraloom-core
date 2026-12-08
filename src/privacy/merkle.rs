@@ -57,8 +57,14 @@ impl MerkleTree {
         }
     }
 
-    /// Create a Merkle tree with persistent storage
-    pub async fn with_storage(storage: Arc<PrivacyStorage>) -> Result<Self, anyhow::Error> {
+    /// Create a Merkle tree with persistent storage (sync variant).
+    ///
+    /// The loads behind this constructor are plain synchronous RocksDB
+    /// reads; the async signature of [`with_storage`](Self::with_storage)
+    /// exists only for call sites that build trees inside async contexts.
+    /// Bridge-enabled nodes need a synchronous constructor because
+    /// `Node::new` is sync (#1793).
+    pub fn with_storage_sync(storage: Arc<PrivacyStorage>) -> Result<Self, anyhow::Error> {
         // Load existing commitments from storage
         let commitments = storage.get_all_commitments()?;
         let leaves: Vec<[u8; 32]> = commitments.iter().map(|c| *c.as_bytes()).collect();

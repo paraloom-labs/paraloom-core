@@ -1435,18 +1435,32 @@ impl Node {
         // with on-chain deposits (started in run()). Compute-only
         // providers and nodes with the bridge disabled skip it.
         //
-        // The pool is in-memory (ShieldedPool::new) rather than
-        // storage-backed on purpose: the deposit listener does not yet
-        // persist its scan cursor, so a persistent tree would
-        // double-index on restart. Rebuilding from chain on each run
-        // keeps the cursor and the tree consistent; persistent indexing
-        // is a follow-up once the cursor is durable.
+        // The pool is storage-backed (#1793). The deposit listener
+        // persists its scan cursor, and `EventListener::start` resumes
+        // *after* that cursor — so on a restart the pool must carry the
+        // pre-restart commitments, leaves, and per-asset supplies across
+        // the gap, or every historical deposit is indexed by nobody and
+        // lost: PoolStateQuery answers zero supply, NullifierQuery and
+        // path() miss every pre-restart note, and the idempotency guard
+        // lets a replayed deposit append a second leaf.
+        // `ShieldedPool::with_storage` reloads all three (and seeds the
+        // idempotency set from the persisted commitments), which is what
+        // makes resuming after the persisted cursor safe.
         let runs_bridge = settings.bridge.enabled
             && matches!(node_type, NodeType::ResourceProvider | NodeType::Bridge);
-        let shielded_pool = if runs_bridge {
-            Some(Arc::new(ShieldedPool::new()))
+        let privacy_storage = if runs_bridge {
+            Some(Arc::new(PrivacyStorage::open(format!(
+                "{}/privacy",
+                settings.storage.data_dir
+            ))?))
         } else {
             None
+        };
+        let shielded_pool = match (&privacy_storage, runs_bridge) {
+            (Some(storage), true) => Some(Arc::new(ShieldedPool::with_storage_sync(
+                storage.clone(),
+            )?)),
+            _ => None,
         };
         let bridge = if runs_bridge {
             // Persist the deposit listener's scan cursor under the node's data
@@ -1512,7 +1526,7 @@ impl Node {
             resource_monitor: Arc::new(resource_monitor),
             coordinator,
             validator,
-            privacy_storage: None,
+            privacy_storage: privacy_storage.clone(),
             shielded_pool,
             bridge,
             compute_executor,
@@ -3551,6 +3565,95 @@ mod tests {
         assert!(node.shielded_pool.is_some());
         assert!(node.bridge.is_some());
         assert!(node.transact_coordinator.is_some());
+    }
+
+    // #1793: the deposit listener persists its scan cursor and resumes
+    // *after* it, so a restart whose pool was built fresh (the old
+    // in-memory ShieldedPool::new) loses every pre-restart deposit:
+    // zeroed supply, missing leaves, and a replayed deposit that would
+    // append a second leaf. The pool is now storage-backed, so the
+    // commitments, leaves, per-asset supply and the idempotency set
+    // all survive a restart against the same data dir.
+    #[tokio::test]
+    async fn bridge_pool_state_survives_node_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::development();
+        settings.bridge.enabled = true;
+        settings.storage.data_dir = dir.path().to_string_lossy().into_owned();
+
+        let note = crate::privacy::types::Note::new_native(
+            crate::privacy::types::ShieldedAddress([7u8; 32]),
+            1_000_000,
+            [9u8; 32],
+        );
+        // The listener credits the leaf the program appended —
+        // `v3_commit(amount, recipient, blinding, asset)` — not
+        // `Note::commitment()` (the v2 hash), so replay the same way.
+        let commitment = {
+            use crate::privacy::poseidon_circom::v3_commit;
+            use ark_bn254::Fr;
+            use ark_ff::PrimeField;
+            let c = v3_commit(
+                Fr::from(1_000_000u64),
+                Fr::from_le_bytes_mod_order(note.recipient.as_bytes()),
+                Fr::from_le_bytes_mod_order(&note.randomness),
+                Fr::from_le_bytes_mod_order(&note.asset_id),
+            );
+            crate::privacy::types::Commitment(crate::privacy::types::fr_to_bytes_32(c))
+        };
+
+        // First boot: deposit is credited into the node's pool, then the
+        // node "restarts" (dropped here; nothing persists the pool except
+        // the storage behind it).
+        {
+            let node = Node::new(settings.clone()).expect("construct node 1");
+            let pool = node.shielded_pool.as_ref().unwrap();
+            pool.credit_commitment(commitment.clone(), note.clone(), 1_000_000, note.asset_id)
+                .await
+                .unwrap();
+
+            assert_eq!(pool.commitment_count().await, 1);
+            assert_eq!(pool.total_supply().await, 1_000_000);
+
+            // The listener persisted its cursor; the restart resumes after
+            // it, so this deposit is never re-indexed from chain.
+            let cursor_path = dir.path().join("bridge_cursor");
+            let sig = solana_sdk::signature::Signature::from([42u8; 64]);
+            std::fs::write(&cursor_path, sig.to_string()).unwrap();
+            assert!(cursor_path.exists());
+
+            assert_eq!(pool.path(&commitment).await.is_ok(), true);
+        }
+
+        // Second boot against the same data dir: the pool must come back
+        // with the deposit intact — leaf, supply, and path all present.
+        let node2 = Node::new(settings).expect("construct node 2");
+        let pool2 = node2.shielded_pool.as_ref().unwrap();
+        assert_eq!(
+            pool2.commitment_count().await,
+            1,
+            "pre-restart commitments must survive the restart"
+        );
+        assert_eq!(
+            pool2.total_supply().await,
+            1_000_000,
+            "per-asset supply must survive the restart"
+        );
+        let reloaded = pool2.get_note(&commitment).await;
+        assert!(
+            reloaded.is_some(),
+            "the note itself must be re-indexable after restart"
+        );
+
+        // And the idempotency guard still holds across the restart: the
+        // listener replaying this deposit (cursor frozen below a failed
+        // sibling) must not append a second leaf.
+        let before = pool2.commitment_count().await;
+        pool2.credit_commitment(commitment, note.clone(), 1_000_000, note.asset_id)
+            .await
+            .unwrap();
+        assert_eq!(pool2.commitment_count().await, before);
+        assert_eq!(pool2.total_supply().await, 1_000_000);
     }
 
     // --- delivered-note mint (#23, paraloom-wallet) ---
