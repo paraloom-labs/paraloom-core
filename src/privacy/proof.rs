@@ -17,6 +17,25 @@ use std::sync::OnceLock;
 /// all-zero id, matching the on-chain `NATIVE_SOL` and the prover-wasm).
 pub const NATIVE_SOL_ASSET_ID: [u8; 32] = [0u8; 32];
 
+/// The v3 transact `ext_data_hash` public input: `SHA-256(recipient ||
+/// ext_amount.to_le_bytes())`, byte-identical to the on-chain
+/// `transact_ext_data_hash` (`programs/paraloom/src/lib.rs`, which computes the
+/// same digest with Solana's `hashv` — `sha256(recipient, amount_le)` — and
+/// anchors it with the ceremony verifying key).
+///
+/// Every off-chain party that feeds this public input must hash these exact
+/// bytes: the on-chain instruction lifts the digest mod p on both sides
+/// (`Fr::from_le_bytes_mod_order`), so a near-full-digest digest that is not
+/// reduced identically on every side would verify the wrong statement —
+/// which is why this is ONE function shared by the verifier and the provers
+/// instead of a per-caller inlined `Sha256`.
+pub fn transact_ext_data_hash(recipient: &[u8; 32], ext_amount: i64) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(recipient);
+    hasher.update(ext_amount.to_le_bytes());
+    hasher.finalize().into()
+}
+
 /// The withdrawal `ext_data_hash` public input bound by `WithdrawCircuitV2`:
 /// `sha256(recipient || amount.to_le_bytes())`. Byte-identical to the on-chain
 /// `withdraw_ext_data_hash` (`programs/paraloom/src/lib.rs`) and the wallet's
@@ -354,16 +373,12 @@ impl ProofVerifier {
         };
 
         // Derived bindings — identical bytes to the on-chain instruction:
-        // ext_data_hash = SHA-256(recipient || ext_amount_le), and
+        // ext_data_hash = SHA-256(recipient || ext_amount_le) via the shared
+        // `transact_ext_data_hash` (one function, so the node's verifier and
+        // every prover can never drift apart on this public input), and
         // public_amount is the field encoding of the signed ext_amount
         // (negative = p - |ext_amount|).
-        let ext_data_hash: [u8; 32] = {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(recipient);
-            hasher.update(ext_amount.to_le_bytes());
-            hasher.finalize().into()
-        };
+        let ext_data_hash = transact_ext_data_hash(recipient, ext_amount);
         let magnitude = Fr::from(ext_amount.unsigned_abs());
         let public_amount = if ext_amount < 0 {
             -magnitude
@@ -661,5 +676,39 @@ mod tests {
         h.update(amount.to_le_bytes());
         let expected: [u8; 32] = h.finalize().into();
         assert_eq!(withdraw_ext_data_hash(&recipient, amount), expected);
+    }
+
+    /// The v3 transact `ext_data_hash` is SHA-256(recipient || i64 LE) — the
+    /// same bytes Solana's `hashv(&[recipient, amount_le])` produces on-chain
+    /// (`transact_ext_data_hash` in the program). Every prover (node ingress,
+    /// relayer, fixture emitters, demo) must feed the circuit the digest of
+    /// THESE EXACT bytes, or the proof verifies a different statement than the
+    /// program settles. Lock the derivation and the cross-check against the
+    /// committed fixture constant, which was emitted through this function.
+    #[test]
+    fn transact_ext_data_hash_matches_solana_hashv_and_fixture() {
+        let recipient = [3u8; 32];
+        let ext_amount: i64 = -500;
+        let mut h = Sha256::new();
+        h.update(recipient);
+        h.update(ext_amount.to_le_bytes());
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(transact_ext_data_hash(&recipient, ext_amount), expected);
+        // The fixture the on-chain e2e test settles with: FIXTURE_EXT_DATA_HASH
+        // = f4f56091ea2505a94a5940b66f77337da526e772096223236b062ddd4bf32210
+        // (see `programs/paraloom/src/transact_fixture_data.rs`), emitted
+        // through this same derivation.
+        let fixture: [u8; 32] = [
+            244, 245, 96, 145, 234, 37, 5, 169, 74, 89, 64, 182, 111, 119, 51, 125, 165, 38, 231,
+            114, 9, 98, 35, 35, 107, 6, 45, 221, 75, 243, 34, 16,
+        ];
+        assert_eq!(expected, fixture);
+        // i64 endianness/width is part of the contract: the program hashes
+        // `ext_amount.to_le_bytes()` (8 bytes), not a u64 magnitude.
+        assert_ne!(
+            transact_ext_data_hash(&recipient, -500),
+            withdraw_ext_data_hash(&recipient, 500),
+            "signed i64 LE (p−500 style) must not equal the u64 withdraw hash"
+        );
     }
 }
