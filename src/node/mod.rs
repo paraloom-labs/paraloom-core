@@ -2455,15 +2455,25 @@ impl Node {
         // SPL settlement (#779) takes the transact_spl path; `recipient` is the
         // recipient token account and the vault is the mint's asset vault.
         let params = match request.mint {
-            Some(mint) => SettlementParams::TransactSpl {
-                recipient_token_account: request.recipient,
-                mint,
-                nullifiers: request.nullifiers,
-                output_commitments: request.output_commitments,
-                root: request.root,
-                ext_amount: request.ext_amount,
-                proof: onchain_proof.to_vec(),
-            },
+            Some(mint) => {
+                // Resolve the mint's owner token program (classic SPL Token
+                // vs Token-2022) and pin it into the payload (#1764): the
+                // on-chain program is token-program-agnostic, and both the
+                // fee-ATA derivation and the transfer CPI key off this
+                // program. A hardcoded classic program freezes every
+                // settlement for a Token-2022-owned mint.
+                let token_program = self.mint_token_program(Pubkey::new_from_array(mint)).await?;
+                SettlementParams::TransactSpl {
+                    recipient_token_account: request.recipient,
+                    mint,
+                    token_program: token_program.to_bytes(),
+                    nullifiers: request.nullifiers,
+                    output_commitments: request.output_commitments,
+                    root: request.root,
+                    ext_amount: request.ext_amount,
+                    proof: onchain_proof.to_vec(),
+                }
+            }
             None => SettlementParams::Transact {
                 recipient: request.recipient,
                 nullifiers: request.nullifiers,
@@ -2493,6 +2503,34 @@ impl Node {
         )
         .await
         .map_err(|e| anyhow!("co-signing round failed: {e}"))
+    }
+
+    /// Resolve which token program owns `mint` (classic SPL Token or
+    /// Token-2022), reading the mint account's owner from the chain (#1764).
+    ///
+    /// The on-chain `TransactSpl` context is token-program-agnostic
+    /// (`Interface<TokenInterface>`), so either program may own a live asset
+    /// mint. The co-sign builder needs the answer in the payload: the ATA
+    /// seeds include the token program, and the `transfer_checked` CPI must
+    /// be handed the program that actually owns the mint's accounts. With no
+    /// bridge initialised (never settles anyway) this falls back to the
+    /// classic program, preserving the pre-#1764 behaviour for nodes that
+    /// cannot reach the chain.
+    async fn mint_token_program(&self, mint: Pubkey) -> Result<Pubkey> {
+        let bridge = match &self.bridge {
+            Some(b) => b.lock().await,
+            None => {
+                return Ok(crate::bridge::solana::SPL_TOKEN_PROGRAM_ID);
+            }
+        };
+        let rpc = bridge
+            .solana_rpc()
+            .ok_or_else(|| anyhow!("bridge RPC not initialised"))?;
+        let account = rpc
+            .get_account(&mint)
+            .await
+            .map_err(|e| anyhow!("failed to read mint account {mint}: {e}"))?;
+        Ok(account.owner)
     }
 
     /// Settle a quorum-approved unified transact via the #260 co-signing path,

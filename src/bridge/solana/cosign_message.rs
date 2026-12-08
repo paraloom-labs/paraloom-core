@@ -59,6 +59,16 @@ pub enum SettlementParams {
     TransactSpl {
         recipient_token_account: [u8; 32],
         mint: [u8; 32],
+        /// The token program that owns `mint` — classic SPL Token or
+        /// Token-2022. The on-chain program is token-program-agnostic
+        /// (`Interface<TokenInterface>`), and both the fee ATA derivation
+        /// (the token program is part of the ATA seeds) and the
+        /// `transfer_checked` CPI key off it, so it must travel in the
+        /// payload: a hardcoded classic program derives a fee account no
+        /// Token-2022 mint's validator ATA lives at, and hands the wrong
+        /// program to a CPI over Token-2022-owned accounts, freezing
+        /// every settlement for such a mint (#1764).
+        token_program: [u8; 32],
         nullifiers: [[u8; 32]; 2],
         output_commitments: [[u8; 32]; 2],
         root: [u8; 32],
@@ -190,6 +200,7 @@ pub fn build_settlement_message(payload: &CoSignPayload) -> Result<Message> {
         SettlementParams::TransactSpl {
             recipient_token_account,
             mint,
+            token_program,
             nullifiers,
             output_commitments,
             root,
@@ -198,12 +209,18 @@ pub fn build_settlement_message(payload: &CoSignPayload) -> Result<Message> {
         } => {
             let mint_pk = Pubkey::new_from_array(*mint);
             let recipient_ta = Pubkey::new_from_array(*recipient_token_account);
+            // The token program that owns `mint`, pinned in the payload by
+            // the leader (resolved from the mint account's owner on chain).
+            // The ATA seeds include the token program, so a Token-2022 mint
+            // must derive its fee ATA against Token-2022 or the derived
+            // address is one no account lives at (#1764).
+            let token_program_pk = Pubkey::new_from_array(*token_program);
             // The settling validator's fee lands in its own ATA for the mint,
             // derived deterministically so every co-signer builds the same ix.
             let fee_ta = super::instructions::derive_associated_token_address(
                 &authority,
                 &mint_pk,
-                &super::instructions::SPL_TOKEN_PROGRAM_ID,
+                &token_program_pk,
             );
             super::instructions::create_transact_spl_instruction(
                 &program_id,
@@ -211,7 +228,7 @@ pub fn build_settlement_message(payload: &CoSignPayload) -> Result<Message> {
                 &mint_pk,
                 &recipient_ta,
                 &fee_ta,
-                &super::instructions::SPL_TOKEN_PROGRAM_ID,
+                &token_program_pk,
                 *nullifiers,
                 *output_commitments,
                 *root,
@@ -308,6 +325,96 @@ mod tests {
             leader_message.serialize(),
             validator_message.serialize(),
             "a validator rebuilding from the transported payload must match the leader's message"
+        );
+    }
+
+    fn sample_transact_spl_payload(token_program: [u8; 32]) -> CoSignPayload {
+        CoSignPayload {
+            program_id: [1u8; 32],
+            authority: [2u8; 32],
+            bridge_vault: [3u8; 32],
+            blockhash: [4u8; 32],
+            quorum_validators: vec![[2u8; 32], [5u8; 32]],
+            params: SettlementParams::TransactSpl {
+                recipient_token_account: [6u8; 32],
+                mint: [7u8; 32],
+                token_program,
+                nullifiers: [[8u8; 32], [9u8; 32]],
+                output_commitments: [[10u8; 32], [11u8; 32]],
+                root: [12u8; 32],
+                ext_amount: -500,
+                proof: vec![0u8; 256],
+            },
+        }
+    }
+
+    // #1764: a Token-2022-owned mint must build against Token-2022, not the
+    // hardcoded classic program. Both the fee ATA (the token program is part
+    // of the ATA seeds) and the instruction's token_program account key off
+    // the payload's token program — with classic hardcoded, every settlement
+    // for a Token-2022 asset reverts and the asset's notes freeze.
+    #[test]
+    fn transact_spl_honours_the_pinned_token_program() {
+        use super::super::instructions::{
+            derive_associated_token_address, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
+        };
+
+        let classic = sample_transact_spl_payload(SPL_TOKEN_PROGRAM_ID.to_bytes());
+        let t2022 = sample_transact_spl_payload(SPL_TOKEN_2022_PROGRAM_ID.to_bytes());
+
+        let classic_msg = build_settlement_message(&classic).expect("classic build");
+        let t2022_msg = build_settlement_message(&t2022).expect("t2022 build");
+
+        // The two programs' messages must differ: a Token-2022 settlement
+        // must not byte-match the classic one it used to collapse into.
+        assert_ne!(classic_msg.serialize(), t2022_msg.serialize());
+
+        // The t2022 message's token_program account (index 12, per the
+        // TransactSpl account order) is Token-2022, and the fee ATA is the
+        // validator's Token-2022 ATA — not its classic one.
+        let account_keys = &t2022_msg.account_keys;
+        // Account order inside the compiled message is header keys first,
+        // then instruction accounts; the token program is the instruction's
+        // 13th account (index 12) and the fee ATA its 7th (index 6), per the
+        // TransactSpl account-order doc.
+        let fee_ta = account_keys[6];
+        assert_eq!(
+            *account_keys
+                .iter()
+                .find(|k| **k == SPL_TOKEN_2022_PROGRAM_ID)
+                .expect("Token-2022 program must appear among the message accounts"),
+            SPL_TOKEN_2022_PROGRAM_ID,
+            "the CPI must be handed the program that owns the mint"
+        );
+        let expected_t2022_ata = derive_associated_token_address(
+            &Pubkey::new_from_array([2u8; 32]),
+            &Pubkey::new_from_array([7u8; 32]),
+            &SPL_TOKEN_2022_PROGRAM_ID,
+        );
+        let classic_ata = derive_associated_token_address(
+            &Pubkey::new_from_array([2u8; 32]),
+            &Pubkey::new_from_array([7u8; 32]),
+            &SPL_TOKEN_PROGRAM_ID,
+        );
+        assert_eq!(fee_ta, expected_t2022_ata);
+        assert_ne!(fee_ta, classic_ata, "the two ATAs must differ");
+    }
+
+    // A co-signer rebuilding from the transported payload bytes lands on the
+    // same Token-2022 message as the leader (the token program travels in
+    // the payload, so determinism survives transport).
+    #[test]
+    fn transact_spl_token_program_survives_transport() {
+        use super::super::instructions::SPL_TOKEN_2022_PROGRAM_ID;
+        let payload = sample_transact_spl_payload(SPL_TOKEN_2022_PROGRAM_ID.to_bytes());
+        let leader_message = build_settlement_message(&payload).expect("leader build");
+        let bytes = payload.to_bytes().expect("serialize");
+        let received = CoSignPayload::from_bytes(&bytes).expect("deserialize");
+        let validator_message = build_settlement_message(&received).expect("validator build");
+        assert_eq!(
+            leader_message.serialize(),
+            validator_message.serialize(),
+            "transported rebuild must match the leader's Token-2022 message"
         );
     }
 
