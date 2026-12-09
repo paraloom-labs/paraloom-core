@@ -1518,6 +1518,16 @@ pub mod paraloom_program {
             );
         }
 
+        // Bind the re-pin to the vault it cannot change (#1814): the supplied
+        // `stake_mint` must be the mint the shared `stake_token_vault` holds.
+        // A reset that names any other mint fails at validation here instead
+        // of bricking `register_validator` (transfer_checked into the vault)
+        // and `slash_validator` (burn from the vault) for every validator.
+        require!(
+            stake_mint == ctx.accounts.stake_token_vault.mint,
+            BridgeError::StakeMintVaultMismatch
+        );
+
         // Grow to the current layout, topping up rent for the extra bytes.
         let new_len = 8 + ValidatorRegistry::INIT_SPACE;
         let rent = Rent::get()?;
@@ -1875,6 +1885,23 @@ pub struct ResetValidatorRegistry<'info> {
     pub program_data: UncheckedAccount<'info>,
 
     pub system_program: Program<'info, System>,
+
+    /// The shared dual-stake vault (#1814). Its mint was fixed at vault-init
+    /// time and can never change: a token account's mint is immutable and the
+    /// vault PDA is only ever `init`-ed once. The reset below re-pins
+    /// `registry.stake_mint`, so the supplied mint must be checked against the
+    /// vault it cannot change — otherwise every `transfer_checked`/`burn` that
+    /// binds to the registry's mint and settles through this vault (all of
+    /// `register_validator` and `slash_validator`) reverts with a mint
+    /// mismatch for every validator until a second reset restores the pin.
+    /// Same binding `WithdrawUnbondedStake` already enforces at its context.
+    #[account(
+        seeds = [b"stake_token_vault"],
+        bump,
+    )]
+    pub stake_token_vault: InterfaceAccount<'info, TokenAccount>,
+
+    pub token_program: Interface<'info, TokenInterface>,
 }
 
 /// Accounts for [`transact_spl`] — the SPL-token settlement path (#779). Mirrors
@@ -2916,4 +2943,7 @@ pub enum BridgeError {
 
     #[msg("Registry reset rebuilt fewer active validators than the caller declared (incomplete remaining_accounts list)")]
     RegistryResetCountMismatch,
+
+    #[msg("Registry reset re-pinned stake_mint to a mint the immutable stake_token_vault does not hold — registration and slashing would brick on a mint mismatch")]
+    StakeMintVaultMismatch,
 }
