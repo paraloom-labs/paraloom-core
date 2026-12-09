@@ -17,12 +17,14 @@ use crate::bridge::solana::{
 use crate::bridge::Result;
 use crate::network::{CoSignRequest, CoSignResponse, SettlementKind};
 use crate::types::NodeId;
+use crate::consensus::reputation::ReputationTracker;
 use solana_sdk::{
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::Transaction,
 };
 use std::future::Future;
+use std::sync::Arc;
 
 /// Run the leader-side co-signing round and return the assembled, fully-signed
 /// settlement transaction (#260).
@@ -40,6 +42,16 @@ use std::future::Future;
 ///
 /// Errors if the message cannot be built, the threshold is not reached, or the
 /// assembled transaction fails to verify.
+///
+/// The leader-side feedback path (#1788): every non-leader peer that does NOT
+/// contribute a verified signature to the assembled round — an explicit decline,
+/// an unparseable response, or a silent timeout — is recorded as a failure on
+/// `reputation` (when supplied), so a validator that votes `Valid` and then
+/// refuses to sign its own settlement is penalized instead of vetoing for free,
+/// repeatedly. A peer that does sign is recorded as a success. The round itself
+/// still fails on an unmet quorum; the penalty is the consequence that lets the
+/// fleet (leader selection weights and the reputation floor) work the blocker
+/// down without an admin.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_cosign_round<S, Fut>(
     leader: &Keypair,
@@ -52,6 +64,7 @@ pub async fn run_cosign_round<S, Fut>(
     quorum_wallets: Vec<Pubkey>,
     peers: &[(Pubkey, NodeId)],
     threshold: usize,
+    reputation: Option<&Arc<ReputationTracker>>,
     send: S,
 ) -> Result<Transaction>
 where
@@ -76,7 +89,22 @@ where
         message: payload.to_bytes()?,
     };
 
-    let collected = gather_signatures(
+    // Feedback wiring (#1788): every peer asked to co-sign is accounted for
+    // after the round, whether it met the quorum or not. A peer that
+    // contributed one of the collected signatures did its job and is recorded
+    // successful; a peer that declined (a `Some` response with `signature:
+    // None`) or timed out (a `None` response) is recorded failed, so a
+    // blocker is penalized even when the rest of the fleet still reaches the
+    // threshold (and especially when the round fails on the unmet quorum).
+    //
+    // Only peers actually ASKED are accounted: `gather_signatures` stops
+    // requesting as soon as the threshold is met, and a peer never asked (the
+    // quorum was already complete) neither signed nor refused — penalizing it
+    // would charge silence for a refusal.
+    let outcomes: Arc<tokio::sync::Mutex<Vec<(NodeId, Option<Pubkey>)>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(peers.len())));
+
+    let gathered = gather_signatures(
         &message,
         (leader.pubkey(), own_sig),
         peers,
@@ -84,17 +112,58 @@ where
         |peer| {
             let send = &send;
             let request = request.clone();
+            let outcomes = Arc::clone(&outcomes);
             async move {
-                let response = send(peer, request).await?;
-                let sig = response.signature?;
-                let wallet = response.wallet_pubkey.parse::<Pubkey>().ok()?;
-                Some((wallet, sig))
+                // Record the outcome for EVERY response shape — including a
+                // transport timeout (`None`) and an unparseable wallet — so the
+                // feedback pass sees every peer that was actually asked.
+                match send(peer.clone(), request).await {
+                    Some(response) => {
+                        let wallet = response.wallet_pubkey.parse::<Pubkey>().ok();
+                        let mut outcomes = outcomes.lock().await;
+                        if let Some(sig) = response.signature {
+                            outcomes.push((peer, wallet));
+                            match wallet {
+                                Some(w) => Some((w, sig)),
+                                None => None,
+                            }
+                        } else {
+                            outcomes.push((peer, None));
+                            None
+                        }
+                    }
+                    None => {
+                        outcomes.lock().await.push((peer, None));
+                        None
+                    }
+                }
             }
         },
     )
-    .await?;
+    .await;
 
-    assemble_transaction(message, &collected)
+    if let Some(tracker) = reputation {
+        let outcomes = outcomes.lock().await;
+        let signed_wallets: std::collections::HashSet<Pubkey> = gathered
+            .as_ref()
+            .map(|collected| collected.keys().copied().collect())
+            .unwrap_or_default();
+        for (peer, wallet) in outcomes.iter() {
+            // A peer that replied under a wallet outside the requested set (or
+            // declined/timed out) did not co-sign this settlement.
+            let signed = wallet.as_ref().is_some_and(|w| signed_wallets.contains(w));
+            let result = if signed {
+                tracker.record_success(peer).await
+            } else {
+                tracker.record_failure(peer).await
+            };
+            if let Err(e) = result {
+                log::warn!("co-sign feedback: could not record {:?}: {}", peer, e);
+            }
+        }
+    }
+
+    assemble_transaction(message, &gathered?)
 }
 
 #[cfg(test)]
@@ -148,6 +217,7 @@ mod tests {
             quorum_wallets,
             &peers,
             3,
+            None,
             |peer, request| {
                 let (p1, p2) = (&p1, &p2);
                 async move {
@@ -190,10 +260,175 @@ mod tests {
             quorum_wallets,
             &peers,
             2,
+            None,
             |_peer, _request| async move { None },
         )
         .await;
 
         assert!(result.is_err(), "an unmet quorum must error, not submit");
+    }
+
+    // --- #1788: refusal feedback -------------------------------------------------
+
+    /// Register a peer into the tracker so `record_failure`/`record_success`
+    /// have a metrics entry (an unknown NodeId is an error, by design).
+    async fn registered_tracker(peers: &[NodeId]) -> Arc<ReputationTracker> {
+        let tracker = Arc::new(ReputationTracker::new());
+        for peer in peers {
+            tracker.register_validator(peer.clone()).await;
+        }
+        tracker
+    }
+
+    /// A decline is recorded: the blocking peer that votes Valid and then
+    /// refuses the settlement round is penalized (reputation drops by the
+    /// failure amount), even though the round still errors on the unmet quorum.
+    #[tokio::test]
+    async fn records_a_refusal_as_a_reputation_failure() {
+        let leader = Keypair::new();
+        let p1 = Keypair::new();
+        let blocker = NodeId(vec![1]);
+        let tracker = registered_tracker(&[blocker.clone()]).await;
+        let before = tracker.get_reputation(&blocker).await.unwrap();
+
+        let quorum_wallets = vec![leader.pubkey(), p1.pubkey()];
+        let peers = vec![(p1.pubkey(), blocker.clone())];
+        let result = run_cosign_round(
+            &leader,
+            Pubkey::new_from_array([1u8; 32]),
+            Pubkey::new_from_array([3u8; 32]),
+            [4u8; 32],
+            "req-1",
+            SettlementKind::Transact,
+            transact_params(),
+            quorum_wallets,
+            &peers,
+            2,
+            Some(&tracker),
+            // The blocker responds but declines (no signature).
+            |_peer, request| {
+                let kp = &p1;
+                async move {
+                    Some(CoSignResponse {
+                        request_id: request.request_id.clone(),
+                        wallet_pubkey: kp.pubkey().to_string(),
+                        signature: None,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err(), "an unmet quorum must error");
+
+        let after = tracker.get_reputation(&blocker).await.unwrap();
+        assert_eq!(
+            after,
+            before - crate::consensus::reputation::REPUTATION_DECREASE_FAILURE,
+            "a co-sign refusal must penalize the refusing validator"
+        );
+    }
+
+    /// A timeout is recorded the same way: a peer that never answers is a
+    /// refusal of the same settlement, so it is penalized too. Here the round
+    /// still ERRORS (the only peer is silent), but the penalty must land even
+    /// on the failure path — that is the whole point of the feedback: a
+    /// permanently-silent blocker is charged for every round it blocks.
+    #[tokio::test]
+    async fn records_a_timeout_as_a_reputation_failure() {
+        let leader = Keypair::new();
+        let blocker_kp = Keypair::new();
+        let blocker = NodeId(vec![1]);
+        let tracker = registered_tracker(&[blocker.clone()]).await;
+        let before = tracker.get_reputation(&blocker).await.unwrap();
+
+        let quorum_wallets = vec![leader.pubkey(), blocker_kp.pubkey()];
+        let peers = vec![(blocker_kp.pubkey(), blocker.clone())];
+        let result = run_cosign_round(
+            &leader,
+            Pubkey::new_from_array([1u8; 32]),
+            Pubkey::new_from_array([3u8; 32]),
+            [4u8; 32],
+            "req-1",
+            SettlementKind::Transact,
+            transact_params(),
+            quorum_wallets,
+            &peers,
+            2,
+            Some(&tracker),
+            |_peer, _request| async move { None },
+        )
+        .await;
+        assert!(result.is_err(), "an unanswered peer still blocks the quorum");
+        let after = tracker.get_reputation(&blocker).await.unwrap();
+        assert_eq!(
+            after,
+            before - crate::consensus::reputation::REPUTATION_DECREASE_FAILURE,
+            "a co-sign timeout must penalize the silent validator"
+        );
+    }
+
+    /// A signer is rewarded, and — the production caller's pruning contract
+    /// (#1788) — a message whose signer set is pruned to the threshold
+    /// assembles when exactly that set signs.
+    #[tokio::test]
+    async fn records_a_signer_as_a_reputation_success() {
+        let leader = Keypair::new();
+        let p1 = Keypair::new();
+        let p2 = Keypair::new();
+        let n1 = NodeId(vec![1]);
+        let n2 = NodeId(vec![2]);
+        let tracker = registered_tracker(&[n1.clone(), n2.clone()]).await;
+        let rep1 = tracker.get_reputation(&n1).await.unwrap();
+        let rep2 = tracker.get_reputation(&n2).await.unwrap();
+
+        // The production caller prunes the message's signer set to the
+        // threshold before the round (#1788) — a message with `n` required
+        // signers cannot be submitted with fewer. Mirror that here: 2-of-3,
+        // so the message carries leader + n1 only, and n2 is never even a
+        // candidate — its silence is structurally unchargeable.
+        let quorum_wallets = vec![leader.pubkey(), p1.pubkey()];
+        let peers = vec![(p1.pubkey(), n1.clone())];
+        let tx = run_cosign_round(
+            &leader,
+            Pubkey::new_from_array([1u8; 32]),
+            Pubkey::new_from_array([3u8; 32]),
+            [4u8; 32],
+            "req-1",
+            SettlementKind::Transact,
+            transact_params(),
+            quorum_wallets,
+            &peers,
+            2,
+            Some(&tracker),
+            |peer, request| {
+                let p1 = &p1;
+                async move {
+                    assert_eq!(peer, NodeId(vec![1]));
+                    Some(honest_response(p1, &request))
+                }
+            },
+        )
+        .await
+        .expect("the round must assemble");
+        assert!(tx.verify().is_ok());
+        assert_eq!(
+            tx.signatures.len(),
+            2,
+            "the pruned 2-of-3 transaction carries exactly the signers it asked"
+        );
+
+        // n1 signed; it is rewarded.
+        let rep1_after = tracker.get_reputation(&n1).await.unwrap();
+        assert!(
+            rep1_after > rep1,
+            "a co-signing validator must earn reputation: {rep1} -> {rep1_after}"
+        );
+        // n2 was never asked — the pruned round does not include it — so its
+        // silence must NOT be charged as a refusal.
+        let rep2_after = tracker.get_reputation(&n2).await.unwrap();
+        assert_eq!(
+            rep2_after, rep2,
+            "an unasked peer must not be penalized for silence"
+        );
     }
 }

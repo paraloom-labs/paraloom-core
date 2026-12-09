@@ -2433,7 +2433,36 @@ impl Node {
         }
         let mut quorum_wallets = vec![leader.pubkey()];
         quorum_wallets.extend(peers.iter().map(|(w, _)| *w));
-        let threshold = quorum_wallets.len();
+        // The threshold is the smallest quorum this node's own consensus
+        // demanded to approve the request (#1788): the configured BFT
+        // `min_validators_for_consensus`, capped by the full Valid-voter set.
+        // Requiring EVERY Valid voter to co-sign let one validator that voted
+        // Valid and then stayed silent veto settlement indefinitely at no cost;
+        // the vote already reached quorum without unanimity, so the round must
+        // too. The refusals themselves are fed back through the reputation
+        // tracker inside `run_cosign_round`, so a persistent blocker is still
+        // worked down without an admin.
+        //
+        // The signature set is pruned to the threshold so the assembled
+        // transaction drops the blocker's required-signer account entirely: a
+        // message with `n` required signers cannot be submitted with fewer, so
+        // a sub-unanimity round is only assemblable when the message is built
+        // over exactly the signers it expects. Ordering is stable (voter order
+        // from the tally), so every node that runs the same round builds the
+        // same bytes.
+        let threshold = quorum_wallets
+            .len()
+            .min(coordinator.min_validators_for_consensus())
+            .max(1);
+        quorum_wallets.truncate(threshold);
+        let peers: Vec<(Pubkey, NodeId)> = peers
+            .into_iter()
+            .take(threshold.saturating_sub(1))
+            .collect();
+        // The round's feedback path (#1788): declining/timing-out peers are
+        // recorded on the coordinator's reputation tracker; signing peers earn
+        // the success increment.
+        let reputation = coordinator.reputation_tracker();
 
         // The on-chain program verifies the proof in its 256-byte alt_bn128
         // wire form; strip the L2 suite tag and convert the compressed body.
@@ -2486,6 +2515,7 @@ impl Node {
             quorum_wallets,
             &peers,
             threshold,
+            Some(reputation),
             |peer, request| {
                 let network = network.clone();
                 async move { network.send_cosign_request(peer, request).await.ok() }
