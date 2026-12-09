@@ -57,11 +57,35 @@ impl MerkleTree {
         }
     }
 
+    /// Maximum number of leaves representable at `depth` (`2^depth`),
+    /// saturated at `usize::MAX` if `depth >= usize::BITS`.
+    fn max_leaves_for_depth(depth: usize) -> usize {
+        if depth >= usize::BITS as usize {
+            usize::MAX
+        } else {
+            1usize << depth
+        }
+    }
+
+    /// Maximum number of leaves representable by this fixed-depth tree (`2^depth`).
+    pub fn capacity(&self) -> usize {
+        Self::max_leaves_for_depth(self.depth)
+    }
+
     /// Create a Merkle tree with persistent storage
     pub async fn with_storage(storage: Arc<PrivacyStorage>) -> Result<Self, anyhow::Error> {
         // Load existing commitments from storage
         let commitments = storage.get_all_commitments()?;
         let leaves: Vec<[u8; 32]> = commitments.iter().map(|c| *c.as_bytes()).collect();
+        let capacity = Self::max_leaves_for_depth(DEFAULT_TREE_DEPTH);
+        if leaves.len() > capacity {
+            anyhow::bail!(
+                "persisted Merkle tree has {} leaves, exceeding fixed-depth capacity ({} for depth {})",
+                leaves.len(),
+                capacity,
+                DEFAULT_TREE_DEPTH
+            );
+        }
 
         // Load cached root if available
         let cached_root = storage.get_merkle_root()?;
@@ -90,6 +114,14 @@ impl MerkleTree {
     pub async fn insert(&self, commitment: &Commitment) -> Result<usize, anyhow::Error> {
         let mut leaves = self.leaves.write().await;
         let index = leaves.len();
+        let capacity = self.capacity();
+        if index >= capacity {
+            anyhow::bail!(
+                "Merkle tree at fixed-depth capacity ({} leaves for depth {})",
+                capacity,
+                self.depth
+            );
+        }
 
         if let Some(storage) = &self.storage {
             storage.insert_commitment(index as u64, commitment).map_err(|e| {
@@ -119,6 +151,16 @@ impl MerkleTree {
     ) -> Result<Vec<usize>, anyhow::Error> {
         let mut leaves = self.leaves.write().await;
         let start_index = leaves.len();
+        let capacity = self.capacity();
+        if commitments.len() > capacity.saturating_sub(start_index) {
+            anyhow::bail!(
+                "Merkle tree batch insert of {} leaves at index {} exceeds fixed-depth capacity ({} leaves for depth {})",
+                commitments.len(),
+                start_index,
+                capacity,
+                self.depth
+            );
+        }
         let indices: Vec<usize> = (start_index..start_index + commitments.len()).collect();
 
         if let Some(storage) = &self.storage {
@@ -634,5 +676,56 @@ mod tests {
             !tree.knows_root(&early).await,
             "a root older than the history window is forgotten"
         );
+    }
+
+    #[tokio::test]
+    async fn insert_rejects_leaf_past_fixed_depth_capacity() {
+        let tree = MerkleTree::with_depth(1);
+        assert_eq!(tree.capacity(), 2);
+
+        let c0 = Commitment([1u8; 32]);
+        let c1 = Commitment([2u8; 32]);
+        let c2 = Commitment([3u8; 32]);
+
+        assert_eq!(tree.insert(&c0).await.unwrap(), 0);
+        assert_eq!(tree.insert(&c1).await.unwrap(), 1);
+        let root_at_capacity = tree.root().await;
+
+        let err = tree
+            .insert(&c2)
+            .await
+            .expect_err("3rd leaf must be rejected for depth-1 tree");
+        assert!(
+            err.to_string().contains("capacity"),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(tree.len().await, 2);
+        assert_eq!(tree.root().await, root_at_capacity);
+        assert!(tree.path(2).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn insert_batch_rejects_overflow_atomically() {
+        let tree = MerkleTree::with_depth(2);
+        assert_eq!(tree.capacity(), 4);
+
+        let initial = [Commitment([1u8; 32]), Commitment([2u8; 32])];
+        assert_eq!(tree.insert_batch(&initial).await.unwrap(), vec![0, 1]);
+        let root_before = tree.root().await;
+
+        // Batch of 3 would reach 5 > 4: must fail atomically without inserting any leaf.
+        let overflow = [
+            Commitment([3u8; 32]),
+            Commitment([4u8; 32]),
+            Commitment([5u8; 32]),
+        ];
+        assert!(tree.insert_batch(&overflow).await.is_err());
+        assert_eq!(tree.len().await, 2);
+        assert_eq!(tree.root().await, root_before);
+
+        // Exact fill (2 more -> 4 total) must succeed.
+        let exact = [Commitment([3u8; 32]), Commitment([4u8; 32])];
+        assert_eq!(tree.insert_batch(&exact).await.unwrap(), vec![2, 3]);
+        assert_eq!(tree.len().await, 4);
     }
 }
