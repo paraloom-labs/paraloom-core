@@ -568,6 +568,21 @@ impl TransactVerificationCoordinator {
         &self.slashing_tracker
     }
 
+    /// The BFT quorum size this coordinator's consensus demands to approve a
+    /// transact (#1788). The settlement co-sign round uses it as its threshold
+    /// floor so a round cannot demand more signatures than the approval itself
+    /// required.
+    pub fn min_validators_for_consensus(&self) -> usize {
+        self.min_validators_for_consensus
+    }
+
+    /// Reference to the reputation tracker, so the settlement co-sign round's
+    /// leader-side feedback path (#1788) can record a co-sign refusal or a
+    /// co-sign success against the refusing/signing validator.
+    pub fn reputation_tracker(&self) -> &Arc<ReputationTracker> {
+        &self.reputation_tracker
+    }
+
     /// Register a validator into the transact consensus, mirroring the
     /// withdrawal coordinator (reputation tracker + leader selector).
     pub async fn register_validator(&self, validator: NodeId) {
