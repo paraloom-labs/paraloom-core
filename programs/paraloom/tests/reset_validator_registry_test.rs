@@ -169,6 +169,8 @@ async fn reset_rebuilds_registry_from_passed_validators_only() {
         authority: upgrade_authority.pubkey(),
         program_data: program_data_pda,
         system_program: system_program::ID,
+        stake_token_vault: Pubkey::find_program_address(&[b"stake_token_vault"], &program_id).0,
+        token_program: spl_token::id(),
     }
     .to_account_metas(None);
     short_metas.push(AccountMeta::new_readonly(pda_a, false));
@@ -203,6 +205,8 @@ async fn reset_rebuilds_registry_from_passed_validators_only() {
         authority: upgrade_authority.pubkey(),
         program_data: program_data_pda,
         system_program: system_program::ID,
+        stake_token_vault: Pubkey::find_program_address(&[b"stake_token_vault"], &program_id).0,
+        token_program: spl_token::id(),
     }
     .to_account_metas(None);
     reset_metas.push(AccountMeta::new_readonly(pda_a, false));
@@ -296,6 +300,8 @@ async fn reset_rejects_non_upgrade_authority() {
             authority: payer.pubkey(),
             program_data: program_data_pda,
             system_program: system_program::ID,
+            stake_token_vault: Pubkey::find_program_address(&[b"stake_token_vault"], &program_id).0,
+            token_program: spl_token::id(),
         }
         .to_account_metas(None),
     };
@@ -303,4 +309,203 @@ async fn reset_rejects_non_upgrade_authority() {
     tx.sign(&[&payer], blockhash);
     let err = banks.process_transaction(tx).await;
     assert!(err.is_err(), "non-authority reset must fail");
+}
+
+#[tokio::test]
+async fn reset_rejects_a_mint_the_vault_does_not_hold() {
+    // #1814: the vault's mint is immutable (created once with `init`, seeds
+    // pinned). A reset that re-pins the registry to a DIFFERENT mint bricks
+    // every register_validator transfer_checked and slash_validator burn on a
+    // mint mismatch — so the reset must fail at validation instead.
+    let program_id = paraloom_program::ID;
+    let mut pt = ProgramTest::new("paraloom_program", program_id, processor!(entry));
+    let (program_data_pda, upgrade_authority) = add_program_data(&mut pt, program_id);
+
+    let validator = Keypair::new();
+    pt.add_account(
+        validator.pubkey(),
+        Account {
+            lamports: 5 * MIN_VALIDATOR_STAKE,
+            data: vec![],
+            owner: system_program::ID,
+            executable: false,
+            rent_epoch: 0,
+        },
+    );
+    let stake_mint = add_stake_mint(&mut pt, Pubkey::new_unique());
+    // A second, brand-new mint the vault has never held (#1814).
+    let wrong_mint = add_stake_mint(&mut pt, Pubkey::new_unique());
+    let token = add_token_account(
+        &mut pt,
+        stake_mint,
+        validator.pubkey(),
+        common::TEST_TOKEN_FUND,
+    );
+    let (mut banks, _payer, blockhash) = pt.start().await;
+    let (registry_pda, _) = Pubkey::find_program_address(&[b"validator_registry"], &program_id);
+    let vault_pda =
+        Pubkey::find_program_address(&[b"stake_token_vault"], &program_id).0;
+
+    let init_ix = Instruction {
+        program_id,
+        data: instruction::InitializeValidatorRegistry {}.data(),
+        accounts: accounts::InitializeValidatorRegistry {
+            stake_mint,
+            stake_token_vault: vault_pda,
+            stake_vault_authority: Pubkey::find_program_address(
+                &[b"stake_vault_authority"],
+                &program_id,
+            )
+            .0,
+            token_program: spl_token::id(),
+            rent: solana_sdk::sysvar::rent::ID,
+            validator_registry: registry_pda,
+            authority: upgrade_authority.pubkey(),
+            program_data: program_data_pda,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    };
+    let mut tx = Transaction::new_with_payer(&[init_ix], Some(&upgrade_authority.pubkey()));
+    tx.sign(&[&upgrade_authority], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+
+    let (reg_ix, validator_pda) = register_ix(
+        program_id,
+        registry_pda,
+        validator.pubkey(),
+        stake_mint,
+        token,
+    );
+    let mut tx = Transaction::new_with_payer(&[reg_ix], Some(&validator.pubkey()));
+    tx.sign(&[&validator], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+    let mut metas = accounts::ResetValidatorRegistry {
+        validator_registry: registry_pda,
+        authority: upgrade_authority.pubkey(),
+        program_data: program_data_pda,
+        system_program: system_program::ID,
+        stake_token_vault: vault_pda,
+        token_program: spl_token::id(),
+    }
+    .to_account_metas(None);
+    metas.push(AccountMeta::new_readonly(validator_pda, false));
+    let bad_reset_ix = Instruction {
+        program_id,
+        data: instruction::ResetValidatorRegistry {
+            stake_mint: wrong_mint,
+            expected_active_validators: 1,
+        }
+        .data(),
+        accounts: metas,
+    };
+    let mut tx = Transaction::new_with_payer(&[bad_reset_ix], Some(&upgrade_authority.pubkey()));
+    tx.sign(&[&upgrade_authority], blockhash);
+    assert!(
+        banks.process_transaction(tx).await.is_err(),
+        "a reset re-pinning a mint the immutable vault does not hold must fail"
+    );
+
+    // Registry untouched: the original mint pin survives the rejected reset,
+    // so registration/slash still work against the vault.
+    let raw = banks.get_account(registry_pda).await.unwrap().unwrap();
+    let after = ValidatorRegistry::try_deserialize(&mut raw.data.as_slice()).unwrap();
+    assert_eq!(after.stake_mint, stake_mint);
+    assert_eq!(after.active_validators, 1);
+}
+
+#[tokio::test]
+async fn reset_repinning_the_vaults_own_mint_succeeds() {
+    // The mirror of the guard above: naming the vault's own mint is the only
+    // legitimate re-pin (e.g. re-asserting the current pin after a migration
+    // that kept the vault), and the reset must go through.
+    let program_id = paraloom_program::ID;
+    let mut pt = ProgramTest::new("paraloom_program", program_id, processor!(entry));
+    let (program_data_pda, upgrade_authority) = add_program_data(&mut pt, program_id);
+
+    let validator = Keypair::new();
+    pt.add_account(
+        validator.pubkey(),
+        Account {
+            lamports: 5 * MIN_VALIDATOR_STAKE,
+            data: vec![],
+            owner: system_program::ID,
+            executable: false,
+            rent_epoch: 0,
+        },
+    );
+    let stake_mint = add_stake_mint(&mut pt, Pubkey::new_unique());
+    let token = add_token_account(
+        &mut pt,
+        stake_mint,
+        validator.pubkey(),
+        common::TEST_TOKEN_FUND,
+    );
+    let (mut banks, _payer, blockhash) = pt.start().await;
+    let (registry_pda, _) = Pubkey::find_program_address(&[b"validator_registry"], &program_id);
+    let vault_pda =
+        Pubkey::find_program_address(&[b"stake_token_vault"], &program_id).0;
+
+    let init_ix = Instruction {
+        program_id,
+        data: instruction::InitializeValidatorRegistry {}.data(),
+        accounts: accounts::InitializeValidatorRegistry {
+            stake_mint,
+            stake_token_vault: vault_pda,
+            stake_vault_authority: Pubkey::find_program_address(
+                &[b"stake_vault_authority"],
+                &program_id,
+            )
+            .0,
+            token_program: spl_token::id(),
+            rent: solana_sdk::sysvar::rent::ID,
+            validator_registry: registry_pda,
+            authority: upgrade_authority.pubkey(),
+            program_data: program_data_pda,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    };
+    let mut tx = Transaction::new_with_payer(&[init_ix], Some(&upgrade_authority.pubkey()));
+    tx.sign(&[&upgrade_authority], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+
+    let (reg_ix, validator_pda) = register_ix(
+        program_id,
+        registry_pda,
+        validator.pubkey(),
+        stake_mint,
+        token,
+    );
+    let mut tx = Transaction::new_with_payer(&[reg_ix], Some(&validator.pubkey()));
+    tx.sign(&[&validator], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+
+    let mut metas = accounts::ResetValidatorRegistry {
+        validator_registry: registry_pda,
+        authority: upgrade_authority.pubkey(),
+        program_data: program_data_pda,
+        system_program: system_program::ID,
+        stake_token_vault: vault_pda,
+        token_program: spl_token::id(),
+    }
+    .to_account_metas(None);
+    metas.push(AccountMeta::new_readonly(validator_pda, false));
+    let reset_ix = Instruction {
+        program_id,
+        data: instruction::ResetValidatorRegistry {
+            stake_mint,
+            expected_active_validators: 1,
+        }
+        .data(),
+        accounts: metas,
+    };
+    let mut tx = Transaction::new_with_payer(&[reset_ix], Some(&upgrade_authority.pubkey()));
+    tx.sign(&[&upgrade_authority], blockhash);
+    banks.process_transaction(tx).await.unwrap();
+
+    let raw = banks.get_account(registry_pda).await.unwrap().unwrap();
+    let after = ValidatorRegistry::try_deserialize(&mut raw.data.as_slice()).unwrap();
+    assert_eq!(after.stake_mint, stake_mint);
+    assert_eq!(after.active_validators, 1);
 }
