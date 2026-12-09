@@ -788,6 +788,15 @@ impl TransactVerificationCoordinator {
                             .write()
                             .await
                             .deactivate_validator(&validator);
+                        // Also erase the unverified advertised wallet from the
+                        // preserved entry (#1637 review): `source_is_onchain_validator`
+                        // and any future re-admission read exactly this field, and
+                        // a lingering unverified wallet would re-open the
+                        // pre-snapshot fail-open window on reconnect.
+                        self.leader_selector
+                            .write()
+                            .await
+                            .clear_validator_wallet(&validator);
                     }
                 }
             }
@@ -1721,6 +1730,70 @@ mod tests {
         assert!(
             coordinator.is_registered_validator(&NodeId(vec![1])).await,
             "a confirmed validator must survive later snapshots"
+        );
+    }
+
+    /// A revoked candidate's unverified wallet must not survive on the
+    /// preserved (deactivated) entry (#1637 review): driver-auth
+    /// (`source_is_onchain_validator`) and re-admission both read exactly
+    /// this field, and while the allowlist is still empty a lingering wallet
+    /// would re-open the pre-snapshot fail-open window — the peer could
+    /// re-count toward the quorum after a reconnect without ever
+    /// re-announcing anything the registry had accepted.
+    #[tokio::test]
+    async fn revoked_candidate_does_not_keep_its_unverified_wallet() {
+        let coordinator = TransactVerificationCoordinator::new();
+        coordinator
+            .register_validator_with_wallet(NodeId(vec![9]), Some("IMPOSTOR".to_string()))
+            .await;
+        coordinator
+            .sync_onchain_stakes(
+                stakes(&[("REALwallet", 1_000_000_000)]),
+                1_000_000_000,
+            )
+            .await;
+        {
+            let sel = coordinator.leader_selector.read().await;
+            let info = sel
+                .get_validator(&NodeId(vec![9]))
+                .expect("entry preserved (deactivated, not deleted)");
+            assert_eq!(
+                info.wallet_pubkey.as_deref(),
+                None,
+                "the revoked candidate's unverified wallet must be erased"
+            );
+            assert!(!info.is_active);
+            assert_eq!(info.stake_amount, 0);
+        }
+        // A later wallet-less re-registration (the connectivity reconciler
+        // path) is gated against the now-populated allowlist and must NOT
+        // smuggle the revoked peer back into the active set.
+        coordinator
+            .register_validator_with_wallet(NodeId(vec![9]), None)
+            .await;
+        assert!(
+            !coordinator.is_registered_validator(&NodeId(vec![9])).await,
+            "a wallet-less re-register after the snapshot is gated like any unverifiable claim"
+        );
+    }
+
+    /// A CONFIRMED candidate's wallet survives the snapshot resolution:
+    /// the erase is scoped to the unverified (revoked) branch only, so
+    /// flap-preservation of a real validator's co-sign identity (#260)
+    /// is untouched.
+    #[tokio::test]
+    async fn confirmed_candidate_keeps_its_wallet() {
+        let coordinator = TransactVerificationCoordinator::new();
+        coordinator
+            .register_validator_with_wallet(NodeId(vec![1]), Some("W1".to_string()))
+            .await;
+        coordinator
+            .sync_onchain_stakes(stakes(&[("W1", 1_000_000_000)]), 1_000_000_000)
+            .await;
+        assert_eq!(
+            coordinator.validator_wallet(&NodeId(vec![1])).await.as_deref(),
+            Some("W1"),
+            "a confirmed validator keeps its on-chain wallet across the resolution"
         );
     }
 }

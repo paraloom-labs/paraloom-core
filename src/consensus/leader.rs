@@ -136,6 +136,26 @@ impl LeaderSelector {
         self.validators.insert(validator.node_id.clone(), validator);
     }
 
+    /// Drop the advertised co-sign wallet from a preserved entry (#1637
+    /// review): when the first on-chain snapshot revokes a pre-snapshot
+    /// candidate, the wallet it announced never resolved on-chain, so it must
+    /// not survive on the (deactivated) entry — `source_is_onchain_validator`
+    /// and re-admission both read this field, and with an empty allowlist a
+    /// lingering wallet would re-open the unauthenticated fail-open window.
+    /// Stake/reputation/liveness are untouched.
+    pub fn clear_validator_wallet(&mut self, node_id: &NodeId) {
+        if let Some(v) = self.validators.get_mut(node_id) {
+            if v.wallet_pubkey.is_some() {
+                log::info!(
+                    "Cleared unverified wallet from revoked candidate: {:?} wallet={:?}",
+                    node_id,
+                    v.wallet_pubkey
+                );
+                v.wallet_pubkey = None;
+            }
+        }
+    }
+
     /// Set each validator's stake to its real on-chain value, keyed by co-sign
     /// wallet. A validator whose wallet has no active on-chain `ValidatorAccount`
     /// (unknown/unadvertised wallet, or unregistered/inactive) is set to 0: it
