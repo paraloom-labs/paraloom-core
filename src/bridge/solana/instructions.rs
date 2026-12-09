@@ -1495,11 +1495,17 @@ mod tests {
         assert_eq!(ix.accounts[0].pubkey, derive_bridge_state(&program_id).0);
         assert!(!ix.accounts[0].is_writable);
         assert!(!ix.accounts[0].is_signer);
-        assert_eq!(ix.accounts[1].pubkey, derive_asset_config(&program_id, &mint).0);
+        assert_eq!(
+            ix.accounts[1].pubkey,
+            derive_asset_config(&program_id, &mint).0
+        );
         assert!(ix.accounts[1].is_writable);
         assert_eq!(ix.accounts[2].pubkey, mint);
         assert!(!ix.accounts[2].is_writable);
-        assert_eq!(ix.accounts[3].pubkey, derive_asset_vault(&program_id, &mint).0);
+        assert_eq!(
+            ix.accounts[3].pubkey,
+            derive_asset_vault(&program_id, &mint).0
+        );
         assert!(ix.accounts[3].is_writable);
         assert_eq!(ix.accounts[4].pubkey, depositor_token_account);
         assert!(ix.accounts[4].is_writable);
@@ -1543,11 +1549,20 @@ mod tests {
         assert!(ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, mint);
         assert!(!ix.accounts[1].is_writable);
-        assert_eq!(ix.accounts[2].pubkey, derive_asset_vault(&program_id, &mint).0);
+        assert_eq!(
+            ix.accounts[2].pubkey,
+            derive_asset_vault(&program_id, &mint).0
+        );
         assert!(ix.accounts[2].is_writable);
-        assert_eq!(ix.accounts[3].pubkey, derive_asset_vault_authority(&program_id).0);
+        assert_eq!(
+            ix.accounts[3].pubkey,
+            derive_asset_vault_authority(&program_id).0
+        );
         assert!(!ix.accounts[3].is_writable);
-        assert_eq!(ix.accounts[4].pubkey, derive_asset_config(&program_id, &mint).0);
+        assert_eq!(
+            ix.accounts[4].pubkey,
+            derive_asset_config(&program_id, &mint).0
+        );
         assert!(ix.accounts[4].is_writable);
         assert_eq!(ix.accounts[5].pubkey, derive_program_data(&program_id).0);
         assert!(!ix.accounts[5].is_writable);
@@ -1563,18 +1578,17 @@ mod tests {
         let authority = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
 
-        let ix = create_set_asset_deposit_cap_instruction(
-            &program_id,
-            &authority,
-            &mint,
-            4_000_000,
-        )
-        .expect("build set_asset_deposit_cap instruction");
+        let ix =
+            create_set_asset_deposit_cap_instruction(&program_id, &authority, &mint, 4_000_000)
+                .expect("build set_asset_deposit_cap instruction");
 
         // asset_config(mut), authority(mut signer), program_data(ro).
         assert_eq!(ix.program_id, program_id);
         assert_eq!(ix.accounts.len(), 3);
-        assert_eq!(ix.accounts[0].pubkey, derive_asset_config(&program_id, &mint).0);
+        assert_eq!(
+            ix.accounts[0].pubkey,
+            derive_asset_config(&program_id, &mint).0
+        );
         assert!(ix.accounts[0].is_writable);
         assert_eq!(ix.accounts[1].pubkey, authority);
         assert!(ix.accounts[1].is_writable);
@@ -1599,7 +1613,10 @@ mod tests {
         // authority write access; the on-chain `Signer` accepts the superset.
         assert_eq!(ix.program_id, program_id);
         assert_eq!(ix.accounts.len(), 2);
-        assert_eq!(ix.accounts[0].pubkey, derive_validator_registry(&program_id).0);
+        assert_eq!(
+            ix.accounts[0].pubkey,
+            derive_validator_registry(&program_id).0
+        );
         assert!(ix.accounts[0].is_writable);
         assert!(!ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, authority);
@@ -1620,6 +1637,9 @@ mod tests {
         let expected = Pubkey::find_program_address(&seeds, &program_id);
         assert_eq!((config, bump), expected);
         // Keyed by mint: a different mint resolves to a different config PDA.
-        assert_ne!(config, derive_asset_config(&program_id, &Pubkey::new_unique()).0);
+        assert_ne!(
+            config,
+            derive_asset_config(&program_id, &Pubkey::new_unique()).0
+        );
     }
 }
