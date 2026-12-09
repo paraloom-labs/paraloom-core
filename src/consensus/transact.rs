@@ -257,6 +257,15 @@ pub struct TransactVerificationCoordinator {
     /// Registered validators
     validators: Arc<RwLock<Vec<NodeId>>>,
 
+    /// Validators admitted BEFORE the first on-chain snapshot landed, with the
+    /// wallet they announced (#1637). The `Discovery` registration is
+    /// unauthenticated, so an unverifiable admission is provisional: when
+    /// `sync_onchain_stakes` first runs, each candidate whose wallet is not in
+    /// the on-chain set is dropped from the voting set. Empty once every
+    /// candidate has been resolved (or never populated when registration
+    /// happens after the snapshot — the normal steady state).
+    pending_candidates: Arc<RwLock<HashMap<NodeId, Option<String>>>>,
+
     /// Leader selector (shared selection model with withdrawals)
     leader_selector: Arc<RwLock<LeaderSelector>>,
 
@@ -330,6 +339,7 @@ impl TransactVerificationCoordinator {
         Self {
             pending: Arc::new(RwLock::new(HashMap::new())),
             validators: Arc::new(RwLock::new(Vec::new())),
+            pending_candidates: Arc::new(RwLock::new(HashMap::new())),
             leader_selector: Arc::new(RwLock::new(LeaderSelector::new())),
             reputation_tracker: Arc::new(ReputationTracker::new()),
             slashing_tracker: Arc::new(SlashingTracker::new()),
@@ -577,6 +587,20 @@ impl TransactVerificationCoordinator {
     /// Register a validator, recording the Solana wallet pubkey it co-signs
     /// settlement with (#260) — the leader maps a voting `NodeId` to the
     /// on-chain `(wallet, pda)` pair the settlement quorum requires.
+    ///
+    /// Admission is gated to the on-chain ValidatorRegistry set (#1637): the
+    /// `Discovery` message that drives registration is unauthenticated at this
+    /// layer, so a self-declared `ResourceProvider` could otherwise inflate the
+    /// voting set with peers that carry no stake and no validator registration.
+    /// Once the on-chain snapshot has landed, a peer is admitted only when its
+    /// advertised wallet is in that set. Before the first snapshot the allowlist
+    /// is empty and registration is UNVERIFIABLE rather than open: the peer is
+    /// remembered as a *candidate* (admitted for head-count/bootstrap purposes,
+    /// exactly the pre-#1637 behaviour) but its wallet is checked against the
+    /// registry the moment the snapshot lands, and a candidate whose wallet is
+    /// not on-chain is dropped from the voting set. The stake gate still
+    /// withholds approval on 0 total stake, so a transiently-admitted peer is
+    /// inert until its real stake is reconciled.
     pub async fn register_validator_with_wallet(
         &self,
         validator: NodeId,
@@ -586,12 +610,14 @@ impl TransactVerificationCoordinator {
         // enter the settlement quorum. Compute ResourceProviders share the same
         // p2p network but must never carry co-sign weight, and a wallet-less
         // connectivity entry (`None`) must never re-seed a real validator at 0
-        // stake. Fail open while the allowlist is empty (pre-first-snapshot /
-        // tests) — the stake gate still withholds on 0 total stake, so a
-        // transiently-admitted peer is inert.
-        {
+        // stake. While the allowlist is empty (pre-first-snapshot / tests) the
+        // announced wallet cannot be verified, so the peer is admitted as a
+        // candidate and re-checked by `sync_onchain_stakes` below.
+        let pre_snapshot = {
             let allow = self.onchain_wallets.read().await;
-            if !allow.is_empty() {
+            if allow.is_empty() {
+                true
+            } else {
                 let admitted = wallet_pubkey
                     .as_ref()
                     .map(|w| allow.contains(w))
@@ -605,8 +631,9 @@ impl TransactVerificationCoordinator {
                     );
                     return;
                 }
+                false
             }
-        }
+        };
 
         let mut validators = self.validators.write().await;
         if !validators.contains(&validator) {
@@ -621,6 +648,16 @@ impl TransactVerificationCoordinator {
         self.reputation_tracker
             .register_validator(validator.clone())
             .await;
+
+        // Track pre-snapshot candidates so the first stake snapshot can drop
+        // the ones whose advertised wallet never resolved on-chain (#1637):
+        // an admission the registry could not verify is provisional, and the
+        // first real snapshot is when it gets confirmed or revoked. Taken
+        // before the moves into the leader-selector block below.
+        if pre_snapshot {
+            let mut candidates = self.pending_candidates.write().await;
+            candidates.insert(validator.clone(), wallet_pubkey.clone());
+        }
 
         // Preserve an existing leader-selector entry's stake/reputation; only a
         // new validator is added with defaults, and an existing one only adopts a
@@ -712,6 +749,48 @@ impl TransactVerificationCoordinator {
             *self.onchain_wallets.write().await = stakes.keys().cloned().collect();
             *self.onchain_registry_total.write().await = registry_total_active_stake;
             *self.onchain_stakes.write().await = stakes.clone();
+            // Resolve the pre-snapshot candidates (#1637): the first real
+            // snapshot is the first moment an announced wallet can be checked
+            // against the registry. A candidate whose wallet IS on-chain is
+            // confirmed (and drops out — later registrations gate normally);
+            // one whose wallet is absent (or that never announced one) is
+            // dropped from the voting set, so an unauthenticated Discovery
+            // claim can no longer buy permanent membership by waiting out the
+            // first reconcile tick.
+            let candidates: Vec<(NodeId, Option<String>)> = {
+                let mut candidates = self.pending_candidates.write().await;
+                candidates.drain().collect()
+            };
+            if !candidates.is_empty() {
+                for (validator, wallet) in candidates {
+                    let confirmed = {
+                        let allow = self.onchain_wallets.read().await;
+                        wallet
+                            .as_ref()
+                            .map(|w| allow.contains(w))
+                            .unwrap_or(false)
+                    };
+                    if confirmed {
+                        log::debug!(
+                            "transact candidate confirmed on-chain: {:?} wallet={:?}",
+                            validator,
+                            wallet
+                        );
+                    } else {
+                        log::info!(
+                            "transact candidate dropped (wallet never resolved on-chain): \
+                             {:?} wallet={:?}",
+                            validator,
+                            wallet
+                        );
+                        self.validators.write().await.retain(|v| v != &validator);
+                        self.leader_selector
+                            .write()
+                            .await
+                            .deactivate_validator(&validator);
+                    }
+                }
+            }
         }
 
         let mut leader_selector = self.leader_selector.write().await;
@@ -1571,5 +1650,77 @@ mod tests {
             assert!(info.is_active);
             assert_eq!(info.stake_amount, 1_000_000_000);
         }
+    }
+
+    // ---- #1637: unauthenticated Discovery admission is provisional ----
+
+    /// A peer that self-registers via the unauthenticated `Discovery` message
+    /// BEFORE the first on-chain snapshot is admitted as a candidate — the
+    /// pre-#1637 fail-open behaviour the bootstrap path needs — and is then
+    /// DROPPED from the voting set when the first real snapshot lands and its
+    /// announced wallet is not in the ValidatorRegistry set. The membership a
+    /// gossip claim bought must not be permanent.
+    #[tokio::test]
+    async fn unverified_discovery_admission_is_revoked_by_the_first_snapshot() {
+        let coordinator = TransactVerificationCoordinator::new();
+        // The self-declaring mesh peer: no stake, no validator registration.
+        coordinator
+            .register_validator_with_wallet(NodeId(vec![9]), Some("IMPOSTOR".to_string()))
+            .await;
+        assert!(
+            coordinator.is_registered_validator(&NodeId(vec![9])).await,
+            "pre-snapshot admission must be provisional-but-active (bootstrap liveness)"
+        );
+
+        // First real snapshot: IMPOSTOR is not among the on-chain wallets.
+        coordinator
+            .sync_onchain_stakes(
+                stakes(&[("REALwallet", 1_000_000_000)]),
+                1_000_000_000,
+            )
+            .await;
+        assert!(
+            !coordinator.is_registered_validator(&NodeId(vec![9])).await,
+            "a wallet that never resolved on-chain must leave the voting set"
+        );
+        {
+            let sel = coordinator.leader_selector.read().await;
+            let info = sel.get_validator(&NodeId(vec![9])).expect("entry preserved");
+            assert!(!info.is_active, "the revoked peer must be deactivated");
+            assert_eq!(info.stake_amount, 0, "it never carried real stake");
+        }
+    }
+
+    /// A candidate whose announced wallet IS on-chain is confirmed by the
+    /// first snapshot and stays in the voting set — the revocation is
+    /// selective, not a blanket purge.
+    #[tokio::test]
+    async fn verified_candidate_is_confirmed_by_the_first_snapshot() {
+        let coordinator = TransactVerificationCoordinator::new();
+        coordinator
+            .register_validator_with_wallet(NodeId(vec![1]), Some("W1".to_string()))
+            .await;
+        assert!(coordinator.is_registered_validator(&NodeId(vec![1])).await);
+
+        coordinator
+            .sync_onchain_stakes(stakes(&[("W1", 1_000_000_000)]), 1_000_000_000)
+            .await;
+        assert!(
+            coordinator.is_registered_validator(&NodeId(vec![1])).await,
+            "an on-chain wallet's provisional admission must be confirmed"
+        );
+
+        // A second snapshot must not re-revoke a confirmed validator (its
+        // candidacy was drained), even if registration is re-run wallet-less.
+        coordinator
+            .register_validator_with_wallet(NodeId(vec![1]), None)
+            .await;
+        coordinator
+            .sync_onchain_stakes(stakes(&[("W1", 1_000_000_000)]), 1_000_000_000)
+            .await;
+        assert!(
+            coordinator.is_registered_validator(&NodeId(vec![1])).await,
+            "a confirmed validator must survive later snapshots"
+        );
     }
 }
