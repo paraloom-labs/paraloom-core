@@ -11,8 +11,9 @@ use crate::bridge::DepositEvent;
 use borsh::BorshDeserialize;
 use solana_sdk::pubkey::Pubkey;
 use solana_transaction_status::{
-    EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction, UiInstruction, UiMessage,
-    UiTransactionEncoding,
+    EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction, UiInstruction,
+    UiLoadedAddresses, UiMessage, UiRawMessage, UiTransactionEncoding,
+    UiTransactionStatusMeta,
 };
 
 /// Account-index position of the depositor (signer) in a legacy deposit
@@ -33,9 +34,17 @@ pub const LISTENER_TX_ENCODING: UiTransactionEncoding = UiTransactionEncoding::J
 ///
 /// Returns an empty vector if the transaction does not target the
 /// Paraloom program, the encoding is not the expected raw JSON form,
-/// or no instruction matches the deposit discriminator. Address-table-
-/// lookup transactions are skipped with a warning — none of the deposit
-/// flows in v0.3 are expected to use LUTs.
+/// or no instruction matches the deposit discriminator.
+///
+/// Versioned (v0) transactions that use address lookup tables carry
+/// only the static account keys in the message; the remaining keys are
+/// resolved by the runtime into `meta.loaded_addresses` (writable keys
+/// first, then readonly). Compiled instruction indices address that
+/// combined list, so the loaded keys are appended to the static keys
+/// before decoding (#1744). A v0 transaction whose lookups are present
+/// but whose loaded addresses are missing is skipped with a warning
+/// rather than decoded against the static keys alone, which would
+/// silently attribute the deposit to the wrong accounts.
 pub fn extract_deposit_events(
     signature: &str,
     confirmed: &EncodedConfirmedTransactionWithStatusMeta,
@@ -90,6 +99,12 @@ pub fn extract_deposit_events(
             return Vec::new();
         }
     };
+    let account_keys =
+        match resolve_account_keys(signature, raw, confirmed.transaction.meta.as_ref(), account_keys)
+        {
+            Some(keys) => keys,
+            None => return Vec::new(),
+        };
 
     let mut events = Vec::new();
 
@@ -243,6 +258,59 @@ fn build_event(
         block: confirmed.slot,
         timestamp: confirmed.block_time.unwrap_or_default(),
     }
+}
+
+/// Append LUT-resolved keys to the static keys, in runtime order:
+/// static ++ `loaded_addresses.writable` ++ `loaded_addresses.readonly`.
+/// Compiled indices in a v0 message address that combined list (#1744).
+///
+/// Returns `None` (caller skips the transaction) when the message carries
+/// address-table lookups but the meta has no loaded addresses — decoding
+/// against the static keys alone would silently misattribute the deposit.
+/// Also returns `None` if a loaded key fails to parse.
+fn resolve_account_keys(
+    signature: &str,
+    raw: &UiRawMessage,
+    meta: Option<&UiTransactionStatusMeta>,
+    mut static_keys: Vec<Pubkey>,
+) -> Option<Vec<Pubkey>> {
+    use solana_transaction_status::option_serializer::OptionSerializer;
+    let has_lookups = raw
+        .address_table_lookups
+        .as_ref()
+        .map(|lookups| !lookups.is_empty())
+        .unwrap_or(false);
+    let loaded = meta.and_then(|m| match &m.loaded_addresses {
+        OptionSerializer::Some(loaded) => Some(loaded),
+        _ => None,
+    });
+    if has_lookups && loaded.is_none() {
+        log::warn!(
+            target: "paraloom::bridge::solana",
+            "tx {} uses address lookup tables but meta.loaded_addresses is missing; skipping rather than decoding against static keys alone",
+            signature
+        );
+        return None;
+    }
+    if let Some(loaded) = loaded {
+        let mut loaded_keys = Vec::with_capacity(loaded.writable.len() + loaded.readonly.len());
+        for key in loaded.writable.iter().chain(loaded.readonly.iter()) {
+            match key.parse::<Pubkey>() {
+                Ok(parsed) => loaded_keys.push(parsed),
+                Err(_) => {
+                    log::warn!(
+                        target: "paraloom::bridge::solana",
+                        "tx {} has unparsable loaded account key '{}'; skipping",
+                        signature,
+                        key
+                    );
+                    return None;
+                }
+            }
+        }
+        static_keys.extend(loaded_keys);
+    }
+    Some(static_keys)
 }
 
 fn parse_account_keys(keys: &[String]) -> std::result::Result<Vec<Pubkey>, String> {
@@ -515,5 +583,216 @@ mod tests {
         };
 
         assert!(decode_compiled_deposit(&ix, &account_keys, &program_id).is_none());
+    }
+
+    // ---- #1744 LUT (v0) regression tests ----
+    // Fixtures shaped as getTransaction JSON returns them: static keys in
+    // message.account_keys, LUT-resolved accounts only in
+    // meta.loaded_addresses, compiled indices addressing the concatenated
+    // resolved list (static ++ writable ++ readonly).
+
+    fn lut_tx(
+        static_keys: Vec<Pubkey>,
+        ix: UiCompiledInstruction,
+        loaded: Option<UiLoadedAddresses>,
+        has_lookups: bool,
+    ) -> EncodedConfirmedTransactionWithStatusMeta {
+        use solana_sdk::hash::Hash;
+        use solana_sdk::message::MessageHeader;
+        use solana_transaction_status::option_serializer::OptionSerializer;
+        use solana_transaction_status::{
+            EncodedTransactionWithStatusMeta, UiAddressTableLookup, UiTransaction,
+        };
+        let lookups = if has_lookups {
+            Some(vec![UiAddressTableLookup {
+                account_key: Pubkey::new_unique().to_string(),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![],
+            }])
+        } else {
+            None
+        };
+        let raw = UiRawMessage {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: static_keys.iter().map(|k| k.to_string()).collect(),
+            recent_blockhash: Hash::default().to_string(),
+            instructions: vec![ix],
+            address_table_lookups: lookups,
+        };
+        let meta = UiTransactionStatusMeta {
+            status: Ok(()),
+            err: None,
+            fee: 0,
+            pre_balances: vec![],
+            post_balances: vec![],
+            inner_instructions: OptionSerializer::None,
+            log_messages: OptionSerializer::None,
+            pre_token_balances: OptionSerializer::None,
+            post_token_balances: OptionSerializer::None,
+            rewards: OptionSerializer::None,
+            loaded_addresses: match loaded {
+                Some(l) => OptionSerializer::Some(l),
+                None => OptionSerializer::None,
+            },
+            return_data: OptionSerializer::None,
+            compute_units_consumed: OptionSerializer::None,
+            cost_units: OptionSerializer::None,
+        };
+        EncodedConfirmedTransactionWithStatusMeta {
+            slot: 42,
+            transaction: EncodedTransactionWithStatusMeta {
+                transaction: EncodedTransaction::Json(UiTransaction {
+                    signatures: vec!["sig".to_string()],
+                    message: UiMessage::Raw(raw),
+                }),
+                meta: Some(meta),
+                version: None,
+            },
+            block_time: Some(123),
+        }
+    }
+
+    fn deposit_note_ix(program_index: u8, accounts: Vec<u8>, amount: u64) -> UiCompiledInstruction {
+        let payload = DepositNoteInstructionData {
+            amount,
+            pubkey: [11u8; 32],
+            blinding: [13u8; 32],
+        };
+        let mut bytes = discriminators::DEPOSIT_NOTE.to_vec();
+        bytes.extend_from_slice(&borsh::to_vec(&payload).unwrap());
+        UiCompiledInstruction {
+            program_id_index: program_index,
+            accounts,
+            data: bs58::encode(bytes).into_string(),
+            stack_height: None,
+        }
+    }
+
+    #[test]
+    fn lut_depositor_via_loaded_addresses_decodes() {
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        // static: bridge_state, bridge_vault, merkle_tree, program (0..3)
+        // loaded writable: depositor at combined index 4
+        let tx = lut_tx(
+            vec![other, other, other, program_id],
+            deposit_note_ix(3, vec![0, 1, 2, 4], 2_500_000),
+            Some(UiLoadedAddresses {
+                writable: vec![depositor.to_string()],
+                readonly: vec![],
+            }),
+            true,
+        );
+        let events = extract_deposit_events("sig", &tx, &program_id);
+        assert_eq!(events.len(), 1, "LUT depositor deposit must not be dropped");
+        assert_eq!(events[0].from, depositor.to_bytes());
+        assert_eq!(events[0].amount, 2_500_000);
+        assert_eq!(events[0].recipient, [11u8; 32]);
+        assert_eq!(events[0].randomness, [13u8; 32]);
+    }
+
+    #[test]
+    fn lut_program_via_loaded_addresses_decodes() {
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        // static: bridge_state, bridge_vault, merkle_tree, depositor (0..3)
+        // loaded readonly: program at combined index 4
+        let tx = lut_tx(
+            vec![other, other, other, depositor],
+            deposit_note_ix(4, vec![0, 1, 2, 3], 2_500_000),
+            Some(UiLoadedAddresses {
+                writable: vec![],
+                readonly: vec![program_id.to_string()],
+            }),
+            true,
+        );
+        let events = extract_deposit_events("sig", &tx, &program_id);
+        assert_eq!(events.len(), 1, "LUT program deposit must not be dropped");
+        assert_eq!(events[0].from, depositor.to_bytes());
+        assert_eq!(events[0].amount, 2_500_000);
+    }
+
+    #[test]
+    fn lut_mint_via_loaded_addresses_decodes_deposit_note_spl() {
+        let program_id = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        // static 0..8: placeholders, depositor@6, program@8; mint loaded writable @9
+        let payload = DepositNoteInstructionData {
+            amount: 5_000_000,
+            pubkey: [11u8; 32],
+            blinding: [13u8; 32],
+        };
+        let mut bytes = discriminators::DEPOSIT_NOTE_SPL.to_vec();
+        bytes.extend_from_slice(&borsh::to_vec(&payload).unwrap());
+        let ix = UiCompiledInstruction {
+            program_id_index: 8,
+            accounts: vec![0, 1, 9, 3, 4, 5, 6, 7],
+            data: bs58::encode(bytes).into_string(),
+            stack_height: None,
+        };
+        let tx = lut_tx(
+            vec![other, other, other, other, other, other, depositor, other, program_id],
+            ix,
+            Some(UiLoadedAddresses {
+                writable: vec![mint.to_string()],
+                readonly: vec![],
+            }),
+            true,
+        );
+        let events = extract_deposit_events("sig", &tx, &program_id);
+        assert_eq!(events.len(), 1, "LUT mint SPL deposit must not be dropped");
+        assert_eq!(events[0].from, depositor.to_bytes());
+        assert_eq!(
+            events[0].asset_id,
+            crate::privacy::poseidon_circom::mint_to_asset(&mint.to_bytes())
+        );
+    }
+
+    #[test]
+    fn lut_lookups_without_loaded_addresses_skips() {
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        // Lookups present but loaded_addresses missing: must skip loudly
+        // (empty vec) rather than decode against static keys alone.
+        let tx = lut_tx(
+            vec![other, other, other, program_id],
+            deposit_note_ix(3, vec![0, 1, 2, 4], 2_500_000),
+            None,
+            true,
+        );
+        let events = extract_deposit_events("sig", &tx, &program_id);
+        assert!(events.is_empty(), "missing loaded_addresses must skip, got {events:?}");
+        let _ = depositor;
+    }
+
+    #[test]
+    fn lut_only_unread_accounts_loaded_still_decodes() {
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        // Boundary: program+depositor static, only vault/tree loaded.
+        // static: bridge_state0, depositor1? -- use deposit_note layout:
+        // accounts [0,1,2,3] with depositor@3 static, program@4 static.
+        let tx = lut_tx(
+            vec![other, other, other, depositor, program_id],
+            deposit_note_ix(4, vec![0, 5, 6, 3], 2_500_000),
+            Some(UiLoadedAddresses {
+                writable: vec![other.to_string(), other.to_string()],
+                readonly: vec![],
+            }),
+            true,
+        );
+        let events = extract_deposit_events("sig", &tx, &program_id);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].from, depositor.to_bytes());
     }
 }
