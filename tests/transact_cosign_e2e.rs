@@ -127,13 +127,20 @@ async fn leader_assembles_a_co_signed_transact_transaction() {
         dir1.path().to_str().unwrap(),
     );
 
+    // The known-root gate (#1827) fails closed without a chain to read, and
+    // this harness has none (dead RPC, above): supply the root history it
+    // would have read, naming the fixture root the spend below uses.
+    let known_root: paraloom::node::KnownRootChecker =
+        Arc::new(|root: &[u8; 32]| *root == [13u8; 32]);
     let node0 = Node::new(settings0)
         .expect("node0")
         .with_transact_proof_verifier(accept_verifier())
+        .with_known_root_checker(known_root.clone())
         .with_transact_consensus_thresholds(1, 2);
     let node1 = Node::new(settings1)
         .expect("node1")
         .with_transact_proof_verifier(accept_verifier())
+        .with_known_root_checker(known_root)
         .with_transact_consensus_thresholds(1, 2);
 
     let n0 = node0.clone();
