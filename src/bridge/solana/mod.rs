@@ -112,6 +112,12 @@ impl SolanaBridge {
         self.program.is_nullifier_spent(nullifier).await
     }
 
+    /// Whether `root` is in the on-chain tree's published root history
+    /// (#1827). Errors propagate so the caller fails closed.
+    pub async fn is_known_root(&self, root: &[u8; 32]) -> Result<bool> {
+        self.program.is_known_root(root).await
+    }
+
     /// Active validators' on-chain stakes (wallet → lamports), for the consensus
     /// stake reconciler.
     pub async fn list_validator_stakes(&self) -> Result<Vec<(solana_sdk::pubkey::Pubkey, u64)>> {

@@ -39,6 +39,42 @@ fn parse_program_version(data: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+/// Byte offset of `root_history` in the on-chain `IncrementalMerkleTree`
+/// account (#1827). The zero-copy `repr(C)` layout after the 8-byte Anchor
+/// discriminator is `next_index: u64`, `root_index: u64`, `root: [u8; 32]`,
+/// `filled_subtrees: [[u8; 32]; 32]`, then `root_history: [[u8; 32]; 64]`
+/// (`programs/paraloom/src/merkle_tree.rs`), so the history starts at
+/// 8 + 8 + 8 + 32 + 32*32 = 1080 and the account is 3128 bytes.
+const ROOT_HISTORY_OFFSET: usize = ANCHOR_DISCRIMINATOR_LEN + 8 + 8 + 32 + 32 * 32;
+const ROOT_HISTORY_SIZE: usize = 64;
+
+/// Whether `root` is in the `root_history` ring buffer of a raw
+/// `IncrementalMerkleTree` account buffer — the off-chain mirror of the
+/// program's `is_known_root` (#1827). The all-zero root is never known,
+/// matching the program: unfilled history slots are zero-filled, so a plain
+/// scan would otherwise "know" the zero root.
+///
+/// A truncated buffer is an error, not "unknown": the caller gates
+/// fee-payer co-signatures on this answer and must fail closed on a
+/// malformed account rather than treat it as a fabricated root (or, worse,
+/// as a known one).
+fn parse_is_known_root(data: &[u8], root: &[u8; 32]) -> Result<bool> {
+    if *root == [0u8; 32] {
+        return Ok(false);
+    }
+    let end = ROOT_HISTORY_OFFSET + ROOT_HISTORY_SIZE * 32;
+    if data.len() < end {
+        return Err(BridgeError::Serialization(format!(
+            "IncrementalMerkleTree account truncated: {} bytes, need >= {}",
+            data.len(),
+            end
+        )));
+    }
+    Ok(data[ROOT_HISTORY_OFFSET..end]
+        .chunks_exact(32)
+        .any(|slot| slot == root))
+}
+
 /// Interface to Paraloom Solana program
 pub struct ProgramInterface {
     /// Solana RPC behind the trait so tests can substitute a mock.
@@ -201,6 +237,34 @@ impl ProgramInterface {
             Ok(account) => account.owner == self.program_id,
             Err(_) => false,
         }
+    }
+
+    /// Whether `root` is a root the program actually published — the
+    /// off-chain mirror of its `is_known_root` ring-buffer check (#1827).
+    ///
+    /// A transact proof is verified against the requester-supplied root, so
+    /// without this check a registered validator peer can fabricate a tree,
+    /// prove a spend against it, enter every honest node's verified cache,
+    /// and extract fee-payer co-signatures for transactions that are
+    /// guaranteed to fail on-chain at `is_known_root` while still charging
+    /// the fee payer. The local shielded pool cannot answer this: it only
+    /// mirrors deposits, while the on-chain tree also appends transact
+    /// output commitments, so a legitimate post-transact root is unknown
+    /// locally. The chain's own history is the only correct source.
+    ///
+    /// Errors (RPC failure, wrong owner, truncated account) propagate so
+    /// the caller fails closed — unlike `is_nullifier_spent`, where an
+    /// unreachable RPC means "retry", here it must mean "do not sign".
+    pub async fn is_known_root(&self, root: &[u8; 32]) -> Result<bool> {
+        let (tree_pda, _) = Pubkey::find_program_address(&[b"merkle_tree"], &self.program_id);
+        let account = self.rpc.get_account(&tree_pda).await?;
+        if account.owner != self.program_id {
+            return Err(BridgeError::ConfigError(format!(
+                "merkle_tree account {} owned by {}, not program {}",
+                tree_pda, account.owner, self.program_id
+            )));
+        }
+        parse_is_known_root(&account.data, root)
     }
 
     /// Get current slot (block number equivalent)
@@ -480,6 +544,83 @@ mod tests {
     #[test]
     fn parse_program_version_rejects_empty_buffer() {
         let err = parse_program_version(&[]).expect_err("empty buffer");
+        assert!(matches!(err, BridgeError::ConfigError(_)));
+    }
+
+    /// A raw `IncrementalMerkleTree` account buffer (3128 bytes) whose
+    /// `root_history` holds `roots` in its first slots, zero-filled after —
+    /// the shape `initialize` + a few appends leaves on chain.
+    fn merkle_tree_account(roots: &[[u8; 32]], owner: Pubkey) -> Account {
+        let mut data = vec![0u8; ROOT_HISTORY_OFFSET + ROOT_HISTORY_SIZE * 32];
+        for (i, root) in roots.iter().enumerate() {
+            let start = ROOT_HISTORY_OFFSET + i * 32;
+            data[start..start + 32].copy_from_slice(root);
+        }
+        Account {
+            lamports: 1,
+            data,
+            owner,
+            executable: false,
+            rent_epoch: 0,
+        }
+    }
+
+    /// #1827: a root the program published is known; a fabricated root —
+    /// the attacker's own tree — is not, wherever in the ring it would sit.
+    #[test]
+    fn parse_is_known_root_recognizes_history_not_fabrications() {
+        let known = [7u8; 32];
+        let account = merkle_tree_account(&[[3u8; 32], known], Pubkey::default());
+        assert!(parse_is_known_root(&account.data, &known).unwrap());
+        assert!(parse_is_known_root(&account.data, &[3u8; 32]).unwrap());
+        assert!(!parse_is_known_root(&account.data, &[9u8; 32]).unwrap());
+    }
+
+    /// Unfilled history slots are zero-filled; the zero root must still be
+    /// unknown, exactly as the program's `is_known_root` rejects it.
+    #[test]
+    fn parse_is_known_root_rejects_zero_root() {
+        let account = merkle_tree_account(&[[7u8; 32]], Pubkey::default());
+        assert!(!parse_is_known_root(&account.data, &[0u8; 32]).unwrap());
+    }
+
+    /// A truncated account is an error the caller fails closed on, never a
+    /// silent "unknown" (and never a panic).
+    #[test]
+    fn parse_is_known_root_rejects_truncated_account() {
+        let err = parse_is_known_root(&[1u8; 100], &[7u8; 32]).expect_err("truncated");
+        assert!(matches!(err, BridgeError::Serialization(_)));
+    }
+
+    /// End to end through the mock RPC: known root → `true`, fabricated
+    /// root → `false`, and an account owned by someone else is an error,
+    /// not an answer.
+    #[tokio::test]
+    async fn is_known_root_reads_the_on_chain_history() {
+        // `program_with_mock` uses the system program id as the program id.
+        let owner = Pubkey::default();
+
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account.lock().unwrap() = Some(Ok(merkle_tree_account(&[[7u8; 32]], owner)));
+        assert!(program_with_mock(mock)
+            .is_known_root(&[7u8; 32])
+            .await
+            .unwrap());
+
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account.lock().unwrap() = Some(Ok(merkle_tree_account(&[[7u8; 32]], owner)));
+        assert!(!program_with_mock(mock)
+            .is_known_root(&[9u8; 32])
+            .await
+            .unwrap());
+
+        let mock = Arc::new(MockBridgeRpc::new());
+        *mock.next_get_account.lock().unwrap() =
+            Some(Ok(merkle_tree_account(&[[7u8; 32]], Pubkey::new_unique())));
+        let err = program_with_mock(mock)
+            .is_known_root(&[7u8; 32])
+            .await
+            .expect_err("wrong owner must error");
         assert!(matches!(err, BridgeError::ConfigError(_)));
     }
 }

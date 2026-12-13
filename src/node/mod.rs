@@ -43,6 +43,13 @@ pub mod transact_ingress;
 pub type TransactProofVerifier =
     Arc<dyn Fn(&crate::consensus::transact::TransactVerificationRequest) -> bool + Send + Sync>;
 
+/// Known-root checker override (#1827). `None` in production, so
+/// `root_is_known` asks the chain (the program's published root history via
+/// the bridge); a multi-node consensus E2E with no chain injects a closure
+/// naming the roots its fixture spends against, mirroring the stake-snapshot
+/// injection (#698) and the proof-verifier seam above.
+pub type KnownRootChecker = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
 pub struct Node {
     settings: Settings,
     network: Arc<NetworkManager>,
@@ -109,6 +116,10 @@ pub struct Node {
     /// Optional transact-proof verifier override (#350 testing seam). `None`
     /// in production.
     transact_proof_verifier_override: Option<TransactProofVerifier>,
+
+    /// Optional known-root checker override (#1827 testing seam). `None` in
+    /// production.
+    known_root_override: Option<KnownRootChecker>,
 
     /// Transact-ingress HTTP server handle (#350). Spawned in run() when
     /// `bridge.transact_ingress_address` is set; aborted in stop().
@@ -432,13 +443,38 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                     .await
                     .contains_key(&request.request_id);
 
+                // Known-root gate (#1827), before the proof and before the
+                // cache: the proof is checked against the requester-supplied
+                // `request.root`, so a fabricated tree yields a perfectly
+                // valid proof for a spend that can never settle — and, once
+                // cached as verified, extracts fee-payer co-signatures for
+                // transactions guaranteed to fail on-chain. Only a root the
+                // program actually published may proceed; an uncheckable
+                // root (RPC down, no bridge) fails closed the same way. This
+                // also runs on a cache hit: a root that has aged out of the
+                // on-chain history window since it was cached can no longer
+                // settle, so re-voting it `Valid` would only re-arm the
+                // same fee burn.
+                let root_rejection = match self.root_is_known(&request.root).await {
+                    Ok(true) => None,
+                    Ok(false) => Some("unknown merkle root".to_string()),
+                    Err(e) => Some(e),
+                };
+
                 // Verify the transact zkSNARK proof, mirroring the transfer
                 // path (#350). Unlike a transfer, the v3 proof binds
                 // `request.root` directly (the on-chain incremental-tree root
                 // carried in the request), so verification needs no pool
                 // state; the pool gate below only keeps non-bridge nodes from
                 // voting on settlements they do not participate in.
-                let vote = if already_verified {
+                let vote = if let Some(reason) = root_rejection {
+                    log::warn!(
+                        "Transact {} rejected before verification: {}",
+                        request.request_id,
+                        reason
+                    );
+                    crate::consensus::vote_tally::VerificationVote::Invalid { reason }
+                } else if already_verified {
                     info!(
                         "Transact {} already verified Valid; reusing cached result",
                         request.request_id
@@ -923,6 +959,56 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                 });
             }
         };
+
+        // Known-root gate (#1827), re-checked at signing time as defence in
+        // depth behind the verification-time gate: the cache match in
+        // `cosign_settlement` binds the payload root to the root we verified,
+        // but a root can age out of the on-chain history window between
+        // verification and co-signing — and anything cached before this gate
+        // existed was never root-checked at all. Signing either kind yields
+        // a fee-payer signature for a transaction guaranteed to fail
+        // on-chain. An undecodable payload or an uncheckable root declines
+        // the same way (fail closed).
+        let payload_root = match CoSignPayload::from_bytes(&request.message) {
+            Ok(payload) => match payload.params {
+                SettlementParams::Transact { root, .. }
+                | SettlementParams::TransactSpl { root, .. } => root,
+            },
+            Err(e) => {
+                log::warn!(
+                    "declining co-sign for {}: undecodable payload: {e}",
+                    request.request_id
+                );
+                return Ok(CoSignResponse {
+                    request_id: request.request_id,
+                    wallet_pubkey: String::new(),
+                    signature: None,
+                });
+            }
+        };
+        match self.root_is_known(&payload_root).await {
+            Ok(true) => {}
+            Ok(false) => {
+                log::warn!(
+                    "declining co-sign for {}: unknown merkle root",
+                    request.request_id
+                );
+                return Ok(CoSignResponse {
+                    request_id: request.request_id,
+                    wallet_pubkey: String::new(),
+                    signature: None,
+                });
+            }
+            Err(e) => {
+                log::warn!("declining co-sign for {}: {}", request.request_id, e);
+                return Ok(CoSignResponse {
+                    request_id: request.request_id,
+                    wallet_pubkey: String::new(),
+                    signature: None,
+                });
+            }
+        }
+
         Ok(cosign_settlement(
             self.cosign_keypair.as_ref(),
             &expected_program_id,
@@ -1528,6 +1614,7 @@ impl Node {
             transact_approval_rx: Arc::new(Mutex::new(transact_approval_rx)),
             transact_submitter_task: Arc::new(Mutex::new(None)),
             transact_proof_verifier_override: None,
+            known_root_override: None,
             transact_ingress: Arc::new(Mutex::new(None)),
             delivered_notes: Arc::new(Mutex::new(Vec::new())),
             cosign_keypair,
@@ -1546,6 +1633,49 @@ impl Node {
     pub fn with_transact_proof_verifier(mut self, verifier: TransactProofVerifier) -> Self {
         self.transact_proof_verifier_override = Some(verifier);
         self
+    }
+
+    /// Inject a known-root checker override (#1827 testing seam), standing
+    /// in for the on-chain root history a chain-less E2E cannot read.
+    /// Production never calls this: the gate then asks the bridge, and
+    /// fails closed when it cannot.
+    pub fn with_known_root_checker(mut self, checker: KnownRootChecker) -> Self {
+        self.known_root_override = Some(checker);
+        self
+    }
+
+    /// Whether `root` is a root the program actually published (#1827) —
+    /// the check that keeps a fabricated-root spend out of the verified
+    /// cache and away from fee-payer co-signatures.
+    ///
+    /// The proof is verified against the requester-supplied root, so proof
+    /// validity alone says nothing about the tree being real: a registered
+    /// validator peer can fabricate a tree, prove a spend against it, and —
+    /// before this gate — collect co-signatures for transactions guaranteed
+    /// to fail on-chain at `is_known_root` while the fee payer still pays.
+    /// Fresh fabricated nullifiers reset the per-nullifier co-sign cap, so
+    /// the cap does not bound the drain; this check does.
+    ///
+    /// Fail-closed: an unreachable RPC or an unconfigured bridge is an
+    /// `Err`, and every caller treats `Err` exactly like an unknown root
+    /// (vote `Invalid`, do not cache, decline to co-sign). A node that
+    /// cannot read the chain cannot settle anyway — settlement needs the
+    /// same RPC for its blockhash — so failing closed costs no liveness
+    /// that was actually available, while failing open would reopen the
+    /// griefing exactly when the RPC is degraded.
+    async fn root_is_known(&self, root: &[u8; 32]) -> std::result::Result<bool, String> {
+        if let Some(checker) = &self.known_root_override {
+            return Ok(checker(root));
+        }
+        match &self.bridge {
+            Some(bridge) => bridge
+                .lock()
+                .await
+                .is_known_root(root)
+                .await
+                .map_err(|e| format!("known-root check unavailable: {e}")),
+            None => Err("known-root check unavailable: no bridge configured".to_string()),
+        }
     }
 
     /// Override the transact-consensus quorum thresholds (#350 testing seam).
@@ -2257,42 +2387,62 @@ impl Node {
         // and never reaches the quorum. Still one vote toward the BFT threshold,
         // not a bypass of it.
         let locally_valid = {
-            let vote = match self.verify_transact_proof(&request).await {
-                Ok(true) => {
-                    // Record the encrypted notes (#196) only AFTER the proof
-                    // verifies and only the first time we see this canonical
-                    // settlement — mirroring the mesh path (#382). Recording
-                    // before verify would let an invalid proof leave notes;
-                    // recording on every sighting would let a replay with
-                    // mutated (non-proof-bound) ciphertexts pollute and
-                    // FIFO-evict the authentic ciphertext.
-                    let already_seen = self
-                        .verified_transacts
-                        .lock()
-                        .await
-                        .contains_key(&request_id);
-                    if !already_seen {
-                        self.record_delivered_notes(
-                            &request.output_commitments,
-                            &request.ciphertexts,
-                            request.mint,
+            // Known-root gate (#1827), mirroring the gossip path: a
+            // fabricated-root spend must not enter this node's verified
+            // cache, earn its self-vote, or be broadcast for other
+            // validators to cache — its proof verifies against the
+            // fabricated root, so proof validity alone cannot stop it.
+            // Fail closed when the root cannot be checked.
+            let root_rejection = match self.root_is_known(&request.root).await {
+                Ok(true) => None,
+                Ok(false) => Some("self-verify: unknown merkle root".to_string()),
+                Err(e) => Some(format!("self-verify: {e}")),
+            };
+            let vote = if let Some(reason) = root_rejection {
+                log::warn!(
+                    "Transact {} rejected before self-verification: {}",
+                    request_id,
+                    reason
+                );
+                crate::consensus::vote_tally::VerificationVote::Invalid { reason }
+            } else {
+                match self.verify_transact_proof(&request).await {
+                    Ok(true) => {
+                        // Record the encrypted notes (#196) only AFTER the proof
+                        // verifies and only the first time we see this canonical
+                        // settlement — mirroring the mesh path (#382). Recording
+                        // before verify would let an invalid proof leave notes;
+                        // recording on every sighting would let a replay with
+                        // mutated (non-proof-bound) ciphertexts pollute and
+                        // FIFO-evict the authentic ciphertext.
+                        let already_seen = self
+                            .verified_transacts
+                            .lock()
+                            .await
+                            .contains_key(&request_id);
+                        if !already_seen {
+                            self.record_delivered_notes(
+                                &request.output_commitments,
+                                &request.ciphertexts,
+                                request.mint,
+                            )
+                            .await;
+                        }
+                        cache_verified(
+                            &self.verified_transacts,
+                            request_id.clone(),
+                            request.clone(),
                         )
                         .await;
+                        crate::consensus::vote_tally::VerificationVote::Valid
                     }
-                    cache_verified(
-                        &self.verified_transacts,
-                        request_id.clone(),
-                        request.clone(),
-                    )
-                    .await;
-                    crate::consensus::vote_tally::VerificationVote::Valid
+                    Ok(false) => crate::consensus::vote_tally::VerificationVote::Invalid {
+                        reason: "self-verify: proof verification failed".to_string(),
+                    },
+                    Err(e) => crate::consensus::vote_tally::VerificationVote::Invalid {
+                        reason: format!("self-verify error: {e}"),
+                    },
                 }
-                Ok(false) => crate::consensus::vote_tally::VerificationVote::Invalid {
-                    reason: "self-verify: proof verification failed".to_string(),
-                },
-                Err(e) => crate::consensus::vote_tally::VerificationVote::Invalid {
-                    reason: format!("self-verify error: {e}"),
-                },
             };
             let locally_valid =
                 matches!(vote, crate::consensus::vote_tally::VerificationVote::Valid);
@@ -2685,10 +2835,13 @@ impl Node {
     ///
     /// Deliberately NOT verified against `pool.root().await`: the v3 proof is
     /// built against `request.root` — the on-chain incremental-tree root
-    /// carried in the request — and the root's legitimacy is enforced at
-    /// settlement by the program's `is_known_root` check over its root
-    /// history. The method therefore needs no pool state at all, which is why
-    /// it takes no pool parameter.
+    /// carried in the request — and the local pool only mirrors deposits, so
+    /// its root is not the chain's. The root's legitimacy is instead
+    /// enforced before this is called (and again before co-signing) by
+    /// `root_is_known`, which mirrors the program's `is_known_root` check
+    /// over its published root history (#1827); settlement re-checks it
+    /// on-chain. The method therefore needs no pool state at all, which is
+    /// why it takes no pool parameter.
     async fn verify_transact_proof(
         &self,
         request: &crate::consensus::transact::TransactVerificationRequest,
@@ -2752,6 +2905,7 @@ impl Clone for Node {
             transact_approval_rx: self.transact_approval_rx.clone(),
             transact_submitter_task: self.transact_submitter_task.clone(),
             transact_proof_verifier_override: self.transact_proof_verifier_override.clone(),
+            known_root_override: self.known_root_override.clone(),
             transact_ingress: self.transact_ingress.clone(),
             delivered_notes: self.delivered_notes.clone(),
             cosign_keypair: self.cosign_keypair.clone(),
@@ -3525,6 +3679,26 @@ mod tests {
         .await;
 
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    // #1827: with no bridge and no checker override, the known-root gate
+    // cannot answer and must error — every caller treats that as a
+    // rejection (fail closed), never as a known root.
+    #[tokio::test]
+    async fn root_is_known_fails_closed_without_bridge() {
+        let node = Node::new(Settings::development()).expect("construct node");
+        assert!(node.root_is_known(&[7u8; 32]).await.is_err());
+    }
+
+    // #1827: the injected checker stands in for the on-chain history — a
+    // published root passes, a fabricated one does not.
+    #[tokio::test]
+    async fn root_is_known_uses_injected_checker() {
+        let node = Node::new(Settings::development())
+            .expect("construct node")
+            .with_known_root_checker(Arc::new(|root: &[u8; 32]| *root == [7u8; 32]));
+        assert!(node.root_is_known(&[7u8; 32]).await.unwrap());
+        assert!(!node.root_is_known(&[9u8; 32]).await.unwrap());
     }
 
     // With the bridge disabled (the default), a node owns neither a

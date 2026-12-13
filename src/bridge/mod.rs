@@ -97,6 +97,22 @@ impl Bridge {
         }
     }
 
+    /// Whether `root` is a root the program actually published (#1827) —
+    /// the gate that keeps a fabricated-root spend out of the verified
+    /// cache and away from fee-payer co-signatures. Unlike
+    /// `is_nullifier_spent`, an unconfigured bridge or an RPC failure is an
+    /// error, not `false`-as-unknown: the caller must fail closed and
+    /// neither cache nor co-sign what it cannot check.
+    pub async fn is_known_root(&self, root: &[u8; 32]) -> Result<bool> {
+        if let Some(ref bridge) = self.solana_bridge {
+            bridge.is_known_root(root).await
+        } else {
+            Err(BridgeError::ConfigError(
+                "Solana bridge not initialized".to_string(),
+            ))
+        }
+    }
+
     /// Latest blockhash for a node-assembled co-signed settlement tx (#260).
     pub async fn latest_blockhash(&self) -> Result<[u8; 32]> {
         if let Some(ref bridge) = self.solana_bridge {
