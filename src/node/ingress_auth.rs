@@ -7,8 +7,20 @@
 //! token (`bridge.ingress_token`); a request without a matching
 //! `Authorization: Bearer <token>` is then refused. With no token configured
 //! the gate is a no-op, preserving the historical behaviour.
+//!
+//! The ingress servers speak plaintext HTTP only — there is no native TLS.
+//! A token therefore only protects an ingress that stays on loopback (or a
+//! genuinely private management network): exposed beyond loopback over
+//! plaintext, the static token and the request body cross the network in
+//! cleartext, so an on-path attacker can steal the token and rewrite
+//! unbound fields (e.g. the delivered-note `ciphertexts`). Beyond-loopback
+//! exposure requires a TLS-terminating proxy (or an encrypted tunnel) in
+//! front of the ingress, with the ingress itself bound to loopback/private
+//! interface behind it. [`plaintext_exposure_warning`] makes the unsafe
+//! combination loud at start-up instead of silent (#1829).
 
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// The optional shared secret an ingress requires. `None` = no auth (only safe
@@ -24,6 +36,35 @@ pub fn token_from_config(configured: &str) -> IngressToken {
     } else {
         Some(Arc::from(t))
     }
+}
+
+/// Start-up warning for the one combination that silently defeats the token
+/// gate (#1829): binding a non-loopback address while a token is configured,
+/// over the ingress's plaintext-HTTP-only transport. The token is static (no
+/// expiry/rotation/scoping), so a single observed request hands an on-path
+/// attacker the write surface permanently, and the unbound `ciphertexts`
+/// can be swapped in flight. Returns `None` for loopback binds (the safe
+/// deployment, including behind a local TLS-terminating proxy) and when no
+/// token is configured (exposing an unauthenticated ingress is #1511's
+/// separate concern). The warning never contains the token itself.
+///
+/// This warns rather than refuses: a non-loopback bind can still be a
+/// private management interface or sit behind a TLS terminator/tunnel on
+/// another host, which the bind address alone cannot distinguish from a
+/// public exposure — but the operator must make that call explicitly, with
+/// the consequence in front of them, not by accident.
+pub fn plaintext_exposure_warning(addr: SocketAddr, token: &IngressToken) -> Option<String> {
+    if token.is_none() || addr.ip().is_loopback() {
+        return None;
+    }
+    Some(format!(
+        "ingress bound to non-loopback address {addr} with a bearer <redacted> \
+         configured, but the ingress serves plaintext HTTP only (no native TLS): \
+         the static token and request bodies will cross the network in cleartext \
+         and can be stolen/rewritten by an on-path attacker. Keep the ingress on \
+         loopback (or a private management network) and put a TLS-terminating \
+         proxy or encrypted tunnel in front of it for beyond-loopback access."
+    ))
 }
 
 /// `Ok` if no token is configured, or the request carries the matching bearer
@@ -99,5 +140,38 @@ mod tests {
             let err = check_bearer(&headers_with(bad), &token).unwrap_err();
             assert_eq!(err.0, StatusCode::UNAUTHORIZED);
         }
+    }
+
+    #[test]
+    fn plaintext_warning_fires_only_for_non_loopback_with_token() {
+        let token = token_from_config("s3cret");
+        // The unsafe combination (#1829): non-loopback (incl. wildcard and
+        // IPv6) with a token over plaintext HTTP.
+        for addr in [
+            "0.0.0.0:8080",
+            "192.168.1.10:8080",
+            "[::]:8080",
+            "[2001:db8::1]:8080",
+        ] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            let warning = plaintext_exposure_warning(addr, &token)
+                .unwrap_or_else(|| panic!("expected warning for {addr}"));
+            assert!(warning.contains("plaintext"), "{warning}");
+            assert!(warning.contains("TLS"), "{warning}");
+            assert!(warning.contains(&addr.to_string()), "{warning}");
+            // The warning must never leak the credential it protects.
+            assert!(!warning.contains("s3cret"), "{warning}");
+        }
+        // Loopback with a token is the safe deployment (e.g. behind a local
+        // TLS-terminating proxy): no warning, v4 or v6.
+        for addr in ["127.0.0.1:8080", "[::1]:8080"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(plaintext_exposure_warning(addr, &token).is_none(), "{addr}");
+        }
+        // No token configured: this warning is specifically about the token
+        // being defeated by the transport; unauthenticated exposure is
+        // tracked separately (#1511).
+        let addr: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert!(plaintext_exposure_warning(addr, &token_from_config("")).is_none());
     }
 }

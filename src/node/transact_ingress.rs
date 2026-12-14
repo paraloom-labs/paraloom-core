@@ -12,6 +12,13 @@
 //! surface: it defaults to disabled (empty `bridge.transact_ingress_address`)
 //! and should stay on a loopback / management interface when enabled.
 //!
+//! Transport: plaintext HTTP only, no native TLS (#1829). The bearer token
+//! (`bridge.ingress_token`) is static, so exposing this server beyond
+//! loopback without a TLS-terminating proxy (or encrypted tunnel) in front
+//! sends the token and request bodies in cleartext — an on-path attacker can
+//! steal the token permanently and swap the proof-unbound `ciphertexts`.
+//! [`serve`] warns loudly on a non-loopback bind with a token configured.
+//!
 //! ## Endpoint
 //! - `POST /transact/submit` — JSON body
 //!   `{ "recipient": hex32, "nullifiers": [hex32, hex32],
@@ -36,7 +43,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::consensus::transact::TransactVerificationRequest;
-use crate::node::ingress_auth::{check_bearer, IngressToken};
+use crate::node::ingress_auth::{check_bearer, plaintext_exposure_warning, IngressToken};
 
 /// A delivered encrypted output note (#196): the output commitment and the
 /// opaque hex ciphertext (`EncryptedNote`) a recipient trial-decrypts. (Moved
@@ -263,12 +270,17 @@ pub fn router(node: Arc<dyn TransactIngress>, token: IngressToken) -> Router {
 
 /// Bind the ingress server on `addr` and serve until the task is dropped.
 /// `token` gates the write endpoint when configured (see
-/// [`crate::node::ingress_auth`]).
+/// [`crate::node::ingress_auth`]). Plaintext HTTP only: a non-loopback bind
+/// with a token configured logs a loud warning (#1829), because the static
+/// token would otherwise cross the network in cleartext.
 pub async fn serve(
     node: Arc<dyn TransactIngress>,
     addr: SocketAddr,
     token: IngressToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(warning) = plaintext_exposure_warning(addr, &token) {
+        log::warn!(target: "paraloom::node::transact_ingress", "{}", warning);
+    }
     log::info!(
         target: "paraloom::node::transact_ingress",
         "Transact ingress listening on http://{}",

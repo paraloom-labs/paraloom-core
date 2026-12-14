@@ -138,7 +138,14 @@ pub struct BridgeConfig {
     /// `transact_ingress_address`) require. When non-empty, a request must
     /// present `Authorization: Bearer <token>` or it is refused with 401 — so an
     /// ingress exposed beyond loopback cannot be driven by an unauthenticated
-    /// caller. Empty (the default) keeps the historical
+    /// caller. The ingress servers speak plaintext HTTP only (no native TLS),
+    /// so the token does NOT make direct beyond-loopback exposure safe: the
+    /// static token would cross the network in cleartext and could be stolen
+    /// by an on-path attacker (#1829). For beyond-loopback access keep the
+    /// ingress on loopback/private interface and front it with a
+    /// TLS-terminating proxy or encrypted tunnel; a non-loopback bind with a
+    /// token configured logs a loud start-up warning. Empty (the default)
+    /// keeps the historical
     /// no-auth behaviour, which is only safe on a loopback/management interface.
     /// `#[serde(default)]` so a config predating this field still parses (and
     /// gets the empty, no-auth default) instead of failing to load.
