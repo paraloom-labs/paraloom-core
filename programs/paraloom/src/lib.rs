@@ -1634,19 +1634,22 @@ pub mod paraloom_program {
     pub fn deactivate_validator(ctx: Context<DeactivateValidator>) -> Result<()> {
         let was_active = ctx.accounts.validator_account.is_active;
         let stake = ctx.accounts.validator_account.stake_amount;
+        let token_stake = ctx.accounts.validator_account.token_stake_amount;
         let who = ctx.accounts.validator_account.validator;
         if was_active {
             let now_slot = Clock::get()?.slot;
             let v = &mut ctx.accounts.validator_account;
             v.is_active = false;
-            // Route the stake into unbonding rather than stranding it: a
-            // deactivated validator can't `unregister` (that requires
-            // is_active), so without this its lamports would have no exit and be
-            // frozen forever. Reclaimable via `withdraw_unbonded_stake` after
-            // the delay, same as unregister.
+            // Route BOTH dual-stake halves (SOL + token) into unbonding rather
+            // than stranding either: a deactivated validator can't `unregister`
+            // (that requires is_active), so without routing `token_stake_amount`
+            // here its tokens would be permanently frozen in the vault when
+            // `withdraw_unbonded_stake` closes the PDA (#1833).
             v.unbonding_amount = v.unbonding_amount.saturating_add(stake);
-            v.unbonding_slot = now_slot.saturating_add(UNBONDING_SLOTS);
             v.stake_amount = 0;
+            v.token_unbonding_amount = v.token_unbonding_amount.saturating_add(token_stake);
+            v.token_stake_amount = 0;
+            v.unbonding_slot = now_slot.saturating_add(UNBONDING_SLOTS);
             let registry = &mut ctx.accounts.validator_registry;
             registry.total_active_stake = registry.total_active_stake.saturating_sub(stake);
             registry.active_validators = registry.active_validators.saturating_sub(1);
@@ -1672,13 +1675,19 @@ pub mod paraloom_program {
     /// the same delayed withdraw path is still allowed so the PDA can close.
     pub fn withdraw_unbonded_stake(ctx: Context<WithdrawUnbondedStake>) -> Result<()> {
         let validator_account = &mut ctx.accounts.validator_account;
+        // Never close the PDA over a live active/dual-stake ledger balance (#1833).
+        require!(
+            !validator_account.is_active
+                && validator_account.stake_amount == 0
+                && validator_account.token_stake_amount == 0,
+            BridgeError::NothingUnbonding
+        );
         let amount = validator_account.unbonding_amount;
         let zero_amount_exit_close = amount == 0
-            && !validator_account.is_active
-            && validator_account.stake_amount == 0
+            && validator_account.token_unbonding_amount == 0
             && validator_account.unbonding_slot > 0;
         require!(
-            amount > 0 || zero_amount_exit_close,
+            amount > 0 || validator_account.token_unbonding_amount > 0 || zero_amount_exit_close,
             BridgeError::NothingUnbonding
         );
         require!(
