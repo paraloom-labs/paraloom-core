@@ -465,6 +465,14 @@ async fn deactivate_routes_stake_to_unbonding_then_withdraws() {
         acc.unbonding_amount, MIN_VALIDATOR_STAKE,
         "the full stake must be routed into unbonding, not stranded"
     );
+    assert_eq!(
+        acc.token_stake_amount, 0,
+        "active token stake zeroed on deactivate (#1833)"
+    );
+    assert_eq!(
+        acc.token_unbonding_amount, TOKEN_STAKE,
+        "the full token half must be routed into unbonding, not stranded (#1833)"
+    );
     assert!(
         acc.unbonding_slot >= UNBONDING_SLOTS,
         "unbonding_slot = deactivation-era slot + UNBONDING_SLOTS"
@@ -493,6 +501,13 @@ async fn deactivate_routes_stake_to_unbonding_then_withdraws() {
         .expect("warp to unbonding slot");
 
     let wallet_before = balance(&mut ctx, validator.pubkey()).await;
+    let token_acc_before = ctx
+        .banks_client
+        .get_account(validator_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let token_bal_before = u64::from_le_bytes(token_acc_before.data[64..72].try_into().unwrap());
     send(
         &mut ctx,
         &validator,
@@ -501,12 +516,24 @@ async fn deactivate_routes_stake_to_unbonding_then_withdraws() {
     .await
     .expect("deactivated validator must be able to withdraw its unbonded stake");
 
-    // The wallet got the released stake plus the refunded rent, and the PDA is
-    // closed (#392) — a fully-exited validator leaves no rent-locked husk behind.
+    // The wallet got the released stake plus the refunded rent, the token
+    // account got back the full TOKEN_STAKE (#1833), and the PDA is closed (#392).
     let wallet_after = balance(&mut ctx, validator.pubkey()).await;
     assert!(
         wallet_after > wallet_before,
         "wallet credited by the released stake + refunded rent"
+    );
+    let token_acc_after = ctx
+        .banks_client
+        .get_account(validator_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let token_bal_after = u64::from_le_bytes(token_acc_after.data[64..72].try_into().unwrap());
+    assert_eq!(
+        token_bal_after,
+        token_bal_before + TOKEN_STAKE,
+        "validator token account must receive the full unbonded token stake (#1833)"
     );
     let closed = ctx
         .banks_client
