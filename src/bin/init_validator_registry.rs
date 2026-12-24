@@ -15,10 +15,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("SOLANA_RPC_URL").unwrap_or_else(|_| "http://localhost:8899".to_string());
     let program_id_str = std::env::var("SOLANA_PROGRAM_ID")?;
     let authority_keypair_path = std::env::var("BRIDGE_AUTHORITY_KEYPAIR_PATH")?;
+    // The dual-stake token mint pinned into the registry at init; the shared
+    // stake_token_vault is created against it in the same instruction.
+    let stake_mint = Pubkey::from_str(&std::env::var("STAKE_MINT").map_err(|_| {
+        "STAKE_MINT is required (the dual-stake token mint to pin into the registry)"
+    })?)?;
 
     println!("RPC URL: {}", rpc_url);
     println!("Program ID: {}", program_id_str);
-    println!("Authority Keypair: {}\n", authority_keypair_path);
+    println!("Authority Keypair: {}", authority_keypair_path);
+    println!("Stake Mint: {}\n", stake_mint);
 
     let program_id = Pubkey::from_str(&program_id_str)?;
 
@@ -42,11 +48,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Use the library builder: it includes the #204 ProgramData
-    // upgrade-authority account the on-chain `InitializeValidatorRegistry`
-    // requires. The hand-rolled 3-account form predated #204 and failed with
-    // AccountNotEnoughKeys (3005).
-    let ix = create_initialize_validator_registry_instruction(&program_id, &authority.pubkey())?;
+    // The vault's token program must be the one that owns the mint (classic
+    // SPL Token or Token-2022); read it rather than assume, mirroring
+    // init_stake_token_vault.
+    let token_program = client.get_account(&stake_mint)?.owner;
+    println!("Token Program: {}\n", token_program);
+
+    // Use the library builder: it passes all 9 accounts the on-chain
+    // `InitializeValidatorRegistry` requires (including the #204 ProgramData
+    // upgrade-authority account and the dual-stake vault accounts). The
+    // earlier 4-account form predated the dual-stake layout and failed
+    // deterministically (#1840).
+    let ix = create_initialize_validator_registry_instruction(
+        &program_id,
+        &authority.pubkey(),
+        &stake_mint,
+        &token_program,
+    )?;
 
     println!("Getting recent blockhash...");
     let blockhash = client.get_latest_blockhash()?;

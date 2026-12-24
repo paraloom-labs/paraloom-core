@@ -220,11 +220,23 @@ pub fn create_initialize_instruction(
 
 /// Create an `initialize_validator_registry` instruction (#204-gated to the
 /// program's upgrade authority, same as `initialize`).
+///
+/// The on-chain `InitializeValidatorRegistry` context also creates the shared
+/// dual-stake `stake_token_vault` inline and pins `stake_mint` as the token
+/// half, so all 9 accounts must be passed in Anchor-context order:
+/// validator_registry, authority, stake_mint, stake_token_vault,
+/// stake_vault_authority, program_data, token_program, system_program, rent.
+/// `token_program` must be the program that owns `stake_mint` (classic SPL
+/// Token or Token-2022), mirroring `create_init_stake_token_vault_instruction`.
 pub fn create_initialize_validator_registry_instruction(
     program_id: &Pubkey,
     authority: &Pubkey,
+    stake_mint: &Pubkey,
+    token_program: &Pubkey,
 ) -> Result<Instruction> {
     let (registry_pda, _) = derive_validator_registry(program_id);
+    let (stake_token_vault, _) = derive_stake_token_vault(program_id);
+    let (stake_vault_authority, _) = derive_stake_vault_authority(program_id);
     let (program_data_pda, _) = derive_program_data(program_id);
 
     Ok(Instruction {
@@ -232,8 +244,13 @@ pub fn create_initialize_validator_registry_instruction(
         accounts: vec![
             AccountMeta::new(registry_pda, false),
             AccountMeta::new(*authority, true),
+            AccountMeta::new_readonly(*stake_mint, false),
+            AccountMeta::new(stake_token_vault, false),
+            AccountMeta::new_readonly(stake_vault_authority, false),
             AccountMeta::new_readonly(program_data_pda, false),
+            AccountMeta::new_readonly(*token_program, false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(RENT_SYSVAR_ID, false),
         ],
         data: discriminators::INITIALIZE_VALIDATOR_REGISTRY.to_vec(),
     })
@@ -1310,5 +1327,53 @@ mod tests {
         assert_eq!(ix.accounts[6].pubkey, token_program);
         assert!(!ix.accounts[6].is_writable);
         assert_eq!(&ix.data[..8], &discriminators::WITHDRAW_UNBONDED_STAKE);
+    }
+
+    /// Pins the full 9-account wire layout of `initialize_validator_registry`
+    /// against the on-chain `InitializeValidatorRegistry` context (#1840):
+    /// validator_registry, authority, stake_mint, stake_token_vault,
+    /// stake_vault_authority, program_data, token_program, system_program,
+    /// rent. The pre-dual-stake builder passed only 4 accounts, so Anchor
+    /// parsed program_data as stake_mint and the shipped init tool could
+    /// never create the registry.
+    #[test]
+    fn test_create_initialize_validator_registry_instruction() {
+        let program_id = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let stake_mint = Pubkey::new_unique();
+        let token_program = SPL_TOKEN_2022_PROGRAM_ID;
+
+        let ix = create_initialize_validator_registry_instruction(
+            &program_id,
+            &authority,
+            &stake_mint,
+            &token_program,
+        )
+        .expect("build initialize_validator_registry instruction");
+
+        assert_eq!(ix.program_id, program_id);
+        assert_eq!(ix.accounts.len(), 9);
+
+        let expected: [(Pubkey, bool, bool); 9] = [
+            (derive_validator_registry(&program_id).0, true, false),
+            (authority, true, true),
+            (stake_mint, false, false),
+            (derive_stake_token_vault(&program_id).0, true, false),
+            (derive_stake_vault_authority(&program_id).0, false, false),
+            (derive_program_data(&program_id).0, false, false),
+            (token_program, false, false),
+            (SYSTEM_PROGRAM_ID, false, false),
+            (RENT_SYSVAR_ID, false, false),
+        ];
+        for (meta, (pubkey, is_writable, is_signer)) in ix.accounts.iter().zip(expected) {
+            assert_eq!(meta.pubkey, pubkey);
+            assert_eq!(meta.is_writable, is_writable, "writable for {pubkey}");
+            assert_eq!(meta.is_signer, is_signer, "signer for {pubkey}");
+        }
+
+        assert_eq!(
+            ix.data,
+            discriminators::INITIALIZE_VALIDATOR_REGISTRY.to_vec()
+        );
     }
 }
