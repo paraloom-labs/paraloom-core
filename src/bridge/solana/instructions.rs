@@ -223,17 +223,30 @@ pub fn create_initialize_instruction(
 pub fn create_initialize_validator_registry_instruction(
     program_id: &Pubkey,
     authority: &Pubkey,
+    stake_mint: &Pubkey,
+    token_program: &Pubkey,
 ) -> Result<Instruction> {
     let (registry_pda, _) = derive_validator_registry(program_id);
+    let (stake_token_vault, _) = derive_stake_token_vault(program_id);
+    let (stake_vault_authority, _) = derive_stake_vault_authority(program_id);
     let (program_data_pda, _) = derive_program_data(program_id);
 
+    // Account order matches the on-chain InitializeValidatorRegistry context.
+    // The vault is created here, so the builder must supply the dual-stake mint,
+    // token program, vault authority PDA, and rent sysvar in addition to the
+    // registry and upgrade-authority accounts.
     Ok(Instruction {
         program_id: *program_id,
         accounts: vec![
             AccountMeta::new(registry_pda, false),
             AccountMeta::new(*authority, true),
+            AccountMeta::new_readonly(*stake_mint, false),
+            AccountMeta::new(stake_token_vault, false),
+            AccountMeta::new_readonly(stake_vault_authority, false),
             AccountMeta::new_readonly(program_data_pda, false),
+            AccountMeta::new_readonly(*token_program, false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(RENT_SYSVAR_ID, false),
         ],
         data: discriminators::INITIALIZE_VALIDATOR_REGISTRY.to_vec(),
     })
