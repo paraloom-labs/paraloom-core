@@ -15,7 +15,7 @@ use ark_ff::PrimeField;
 use solana_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -40,6 +40,56 @@ const MAX_SIGNATURE_PAGES: usize = 50;
 /// are dropped — the cursor is still the primary defense against
 /// reprocessing.
 const SEEN_SIGNATURE_CAP: usize = 100_000;
+
+/// Bounded dedup set with true oldest-first eviction (#1844 R3-7).
+///
+/// The previous implementation cleared the ENTIRE set when the cap was
+/// reached — contradicting the cap's own documentation — so every signature
+/// still inside the `until` window was re-fetched and re-processed, and the
+/// poll loop inflated `total_deposits` / `volume_deposited` on the no-op
+/// re-processing path. This keeps insertion order and evicts only the
+/// oldest entries, as documented.
+#[derive(Default)]
+struct SeenSignatures {
+    set: HashSet<Signature>,
+    order: VecDeque<Signature>,
+}
+
+impl SeenSignatures {
+    fn contains(&self, sig: &Signature) -> bool {
+        self.set.contains(sig)
+    }
+
+    fn insert(&mut self, sig: Signature) {
+        self.insert_with_cap(sig, SEEN_SIGNATURE_CAP);
+    }
+
+    fn insert_with_cap(&mut self, sig: Signature, cap: usize) {
+        if !self.set.insert(sig) {
+            return;
+        }
+        self.order.push_back(sig);
+        while self.set.len() > cap {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.set.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn remove(&mut self, sig: &Signature) {
+        if self.set.remove(sig) {
+            self.order.retain(|s| s != sig);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
 
 /// Event listener for deposit events
 pub struct EventListener {
@@ -68,7 +118,7 @@ pub struct EventListener {
     /// across-restart case for everything strictly older than itself;
     /// this set covers the within-poll case where the same signature
     /// appears in two consecutive batches before the cursor advances.
-    seen_signatures: Arc<RwLock<HashSet<Signature>>>,
+    seen_signatures: Arc<RwLock<SeenSignatures>>,
 
     /// Last slot number observed on a processed deposit. Reported via
     /// [`BridgeStats::last_block`] for operator visibility.
@@ -83,7 +133,7 @@ struct PollerState {
     pool: Arc<ShieldedPool>,
     stats: Arc<RwLock<BridgeStats>>,
     last_signature: Arc<RwLock<Option<Signature>>>,
-    seen_signatures: Arc<RwLock<HashSet<Signature>>>,
+    seen_signatures: Arc<RwLock<SeenSignatures>>,
     last_processed_slot: Arc<RwLock<u64>>,
     /// Slot count above which the listener emits a warning each poll —
     /// pulled from [`BridgeConfig::event_lag_warn_threshold_slots`].
@@ -114,7 +164,7 @@ impl EventListener {
             stats,
             running: Arc::new(RwLock::new(false)),
             last_signature: Arc::new(RwLock::new(None)),
-            seen_signatures: Arc::new(RwLock::new(HashSet::new())),
+            seen_signatures: Arc::new(RwLock::new(SeenSignatures::default())),
             last_processed_slot: Arc::new(RwLock::new(0)),
         }
     }
@@ -633,9 +683,6 @@ impl EventListener {
         {
             let mut seen = state.seen_signatures.write().await;
             for sig in newly_seen {
-                if seen.len() >= SEEN_SIGNATURE_CAP {
-                    seen.clear();
-                }
                 seen.insert(sig);
             }
         }
@@ -707,6 +754,32 @@ impl EventListener {
 mod tests {
     use super::*;
     use crate::privacy::pedersen;
+
+    /// #1844 R3-7: reaching the cap evicts only the oldest entries, never
+    /// clears the whole dedup set.
+    #[test]
+    fn seen_signatures_evicts_oldest_not_all() {
+        let sig = |b: u8| Signature::from([b; 64]);
+        let mut seen = SeenSignatures::default();
+        for b in 1..=5u8 {
+            seen.insert_with_cap(sig(b), 3);
+        }
+        assert_eq!(seen.len(), 3);
+        assert!(!seen.contains(&sig(1)), "oldest evicted");
+        assert!(!seen.contains(&sig(2)), "second-oldest evicted");
+        for b in 3..=5u8 {
+            assert!(seen.contains(&sig(b)), "recent {b} retained");
+        }
+        // Re-inserting a present signature is a no-op (no order churn).
+        seen.insert_with_cap(sig(5), 3);
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains(&sig(3)));
+        // Removal (failed-deposit retry path) frees the slot.
+        seen.remove(&sig(3));
+        assert!(!seen.contains(&sig(3)));
+        seen.insert_with_cap(sig(6), 3);
+        assert!(seen.contains(&sig(4)) && seen.contains(&sig(6)));
+    }
 
     /// The pool's leaf has to be the leaf the program appended, or the two
     /// trees drift apart and the first anyone hears of it is a settlement
@@ -834,7 +907,7 @@ mod tests {
             pool: Arc::new(ShieldedPool::new()),
             stats: Arc::new(RwLock::new(BridgeStats::default())),
             last_signature: Arc::new(RwLock::new(None)),
-            seen_signatures: Arc::new(RwLock::new(HashSet::new())),
+            seen_signatures: Arc::new(RwLock::new(SeenSignatures::default())),
             last_processed_slot: Arc::new(RwLock::new(0)),
             lag_warn_threshold_slots: 100,
             batch_limit: SIGNATURE_BATCH_LIMIT,

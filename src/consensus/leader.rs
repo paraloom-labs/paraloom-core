@@ -170,7 +170,14 @@ impl LeaderSelector {
     /// # Returns
     /// Selected leader's NodeId
     pub fn select_leader(&self, seed: &[u8]) -> Result<NodeId> {
-        let active_validators: Vec<_> = self.validators.values().filter(|v| v.is_active).collect();
+        // Deterministic candidate order (#1844 R3-10): `HashMap::values()`
+        // iterates in a per-process randomized order, so the weighted walk
+        // below could select a different leader on every validator for the
+        // same seed, breaking the documented determinism contract. Sort by
+        // node id so every process walks the same sequence.
+        let mut active_validators: Vec<_> =
+            self.validators.values().filter(|v| v.is_active).collect();
+        active_validators.sort_by(|a, b| a.node_id.0.cmp(&b.node_id.0));
 
         if active_validators.is_empty() {
             return Err(anyhow!("No active validators available"));
@@ -188,7 +195,7 @@ impl LeaderSelector {
 
         // Select validator based on weighted random
         let mut cumulative_weight = 0u128;
-        for validator in active_validators {
+        for validator in &active_validators {
             cumulative_weight += validator.selection_weight();
             if random_value < cumulative_weight {
                 log::debug!(
@@ -201,11 +208,9 @@ impl LeaderSelector {
             }
         }
 
-        // Fallback to last validator (should never happen due to cumulative math)
-        Ok(self
-            .validators
-            .values()
-            .filter(|v| v.is_active)
+        // Fallback to last validator in the deterministic order (should
+        // never happen due to cumulative math)
+        Ok(active_validators
             .last()
             .ok_or_else(|| anyhow!("No active validators"))?
             .node_id
@@ -246,7 +251,14 @@ impl LeaderSelector {
             .cloned()
             .collect();
 
-        validators.sort_by_key(|b| std::cmp::Reverse(b.selection_weight()));
+        // Weight descending, node id ascending as the deterministic
+        // tie-break (#1844 R3-10) — equal weights must not order by
+        // HashMap iteration.
+        validators.sort_by(|a, b| {
+            b.selection_weight()
+                .cmp(&a.selection_weight())
+                .then_with(|| a.node_id.0.cmp(&b.node_id.0))
+        });
         validators
     }
 
@@ -320,6 +332,43 @@ mod tests {
             sel.get_validator(&NodeId(vec![3])).unwrap().stake_amount,
             0,
             "a validator with no wallet carries no stake weight"
+        );
+    }
+
+    /// #1844 R3-10: leader selection must not depend on HashMap iteration
+    /// order — the same validator set built in a different insertion order
+    /// selects the same leader for every seed.
+    #[test]
+    fn select_leader_is_insertion_order_independent() {
+        let build = |order: &[u8]| {
+            let mut sel = LeaderSelector::new();
+            for &i in order {
+                sel.register_validator(ValidatorInfo::new(
+                    NodeId(vec![i]),
+                    (i as u64 + 1) * 1_000_000_000,
+                    1000,
+                ));
+            }
+            sel
+        };
+        let a = build(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let b = build(&[8, 3, 6, 1, 7, 2, 5, 4]);
+        for seed in 0..64u8 {
+            assert_eq!(
+                a.select_leader(&[seed]).unwrap(),
+                b.select_leader(&[seed]).unwrap(),
+                "seed {seed} must select the same leader regardless of insertion order"
+            );
+        }
+        assert_eq!(
+            a.get_validators_by_weight()
+                .iter()
+                .map(|v| v.node_id.clone())
+                .collect::<Vec<_>>(),
+            b.get_validators_by_weight()
+                .iter()
+                .map(|v| v.node_id.clone())
+                .collect::<Vec<_>>()
         );
     }
 
