@@ -853,6 +853,19 @@ impl TransactVerificationCoordinator {
             return Ok(());
         }
 
+        // Deadline on the WRITE path (#1844 R3-5): `check_consensus` already
+        // refuses a timed-out round, but `submit_result` is where the vote is
+        // inserted and the approval emitted — without this guard a validator
+        // could withhold its `Valid` vote past the 30 s deadline and still
+        // complete quorum in the window before the cleanup sweeper runs.
+        if consensus.tally.is_timed_out() {
+            log::warn!(
+                "dropping vote for {}: round deadline has passed",
+                result.request_id
+            );
+            return Ok(());
+        }
+
         // Structural backstop behind the ingress signature check: a vote with no
         // wallet or no signature can never be counted (the self-vote is signed
         // too, so this is safe for the initiator).
@@ -1232,6 +1245,34 @@ mod tests {
             approvals.try_recv().is_ok(),
             "authority + co-signer wallet quorum must settle"
         );
+    }
+
+    /// #1844 R3-5: a vote arriving after the round deadline must not be
+    /// inserted and must not complete quorum / emit an approval, even though
+    /// the cleanup sweeper has not yet removed the round.
+    #[tokio::test]
+    async fn post_deadline_votes_do_not_complete_quorum() {
+        let (coord, mut approvals) = coord_2of2().await;
+        let req = canonical_request();
+        let id = req.request_id.clone();
+        coord.start_verification(req).await.unwrap();
+        // Force the round past its deadline without waiting 30 s.
+        coord
+            .pending
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .tally
+            .deadline = 0;
+        coord.submit_result(vote(&id, 0, "W0", true)).await.unwrap();
+        coord.submit_result(vote(&id, 1, "W1", true)).await.unwrap();
+        assert!(
+            approvals.try_recv().is_err(),
+            "post-deadline votes must not emit an approval"
+        );
+        let (_, valid, _) = coord.get_status(&id).await.unwrap();
+        assert_eq!(valid, 0, "post-deadline votes must not be tallied");
     }
 
     /// CORE FIX: a co-signer removed from the active NodeId set (flap) still has

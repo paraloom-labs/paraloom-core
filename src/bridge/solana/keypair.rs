@@ -47,24 +47,43 @@ pub fn generate_keypair() -> Keypair {
 /// Save keypair to file in JSON format
 #[allow(dead_code)]
 pub fn save_keypair_to_file(keypair: &Keypair, path: &str) -> Result<()> {
+    use std::io::Write;
+
     let bytes = keypair.to_bytes();
     let json = serde_json::to_string(&bytes.to_vec())
         .map_err(|e| BridgeError::ConfigError(format!("Failed to serialize keypair: {}", e)))?;
 
-    fs::write(path, json)
-        .map_err(|e| BridgeError::ConfigError(format!("Failed to write keypair file: {}", e)))?;
-
-    // The file holds the secret key — restrict it to the owner (0600) so it is
-    // never left world-readable at the process umask.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            BridgeError::ConfigError(format!(
-                "Failed to restrict keypair file permissions: {}",
-                e
-            ))
-        })?;
+    // The file holds the secret key — it must be owner-only (0600) BEFORE
+    // any secret bytes reach disk (#1844 R3-8). Writing first and chmod'ing
+    // after leaves a world-readable window at the process umask, and a
+    // failed chmod left the full secret on disk at umask permissions. So:
+    // create/truncate, restrict the mode on the open file, then write; on
+    // any error after creation, remove the partial file.
+    let write_secret = || -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        // `mode` only applies on creation; an existing file keeps its old
+        // permissions, so tighten explicitly — still before writing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(json.as_bytes())?;
+        file.sync_all()
+    };
+    if let Err(e) = write_secret() {
+        let _ = fs::remove_file(path);
+        return Err(BridgeError::ConfigError(format!(
+            "Failed to write keypair file: {}",
+            e
+        )));
     }
 
     Ok(())
@@ -107,6 +126,21 @@ mod tests {
 
         // Verify they match
         assert_eq!(pubkey, loaded.pubkey());
+    }
+
+    /// #1844 R3-8: overwriting a pre-existing world-readable file must still
+    /// end owner-only — the mode is tightened before the secret is written,
+    /// not chmod'ed after.
+    #[cfg(unix)]
+    #[test]
+    fn test_save_over_loose_file_ends_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path().to_str().unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        save_keypair_to_file(&generate_keypair(), path).unwrap();
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "got {:o}", mode & 0o777);
     }
 
     #[test]

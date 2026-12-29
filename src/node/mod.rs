@@ -134,6 +134,14 @@ pub struct Node {
     /// request). Bounded by `MAX_VERIFIED_CACHE`; entries are short-lived.
     verified_transacts: Arc<Mutex<HashMap<String, TransactVerificationRequest>>>,
 
+    /// Transact requests this node verified as `Invalid` (#1844 PL-05), keyed
+    /// by canonical request id. The canonical id binds the proof bytes, so an
+    /// invalid verdict is deterministic for that id: caching it stops a peer
+    /// replaying the same invalid proof from re-running full Groth16
+    /// verification on every gossip delivery. Bounded like
+    /// `verified_transacts`.
+    invalid_transacts: Arc<Mutex<HashMap<String, ()>>>,
+
     /// Per-spend co-sign counter (#593/#606), keyed on the input nullifiers.
     /// The co-sign signature is this node's Solana fee-payer signature; capping
     /// how many times we sign one spend bounds how many fee-paying replays a
@@ -432,6 +440,17 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                     .await
                     .contains_key(&request.request_id);
 
+                // Negative cache (#1844 PL-05): a canonical id binds the proof
+                // bytes, so a proof we already judged invalid is invalid on
+                // every replay — answer from cache instead of re-running
+                // Groth16 for a peer replaying the same invalid request.
+                let already_invalid = !already_verified
+                    && self
+                        .invalid_transacts
+                        .lock()
+                        .await
+                        .contains_key(&request.request_id);
+
                 // Verify the transact zkSNARK proof, mirroring the transfer
                 // path (#350). Unlike a transfer, the v3 proof binds
                 // `request.root` directly (the on-chain incremental-tree root
@@ -444,6 +463,14 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                         request.request_id
                     );
                     crate::consensus::vote_tally::VerificationVote::Valid
+                } else if already_invalid {
+                    info!(
+                        "Transact {} already verified Invalid; reusing cached result",
+                        request.request_id
+                    );
+                    crate::consensus::vote_tally::VerificationVote::Invalid {
+                        reason: "Proof verification failed".to_string(),
+                    }
                 } else if self.shielded_pool.is_some() {
                     match self.verify_transact_proof(&request).await {
                         Ok(true) => {
@@ -480,6 +507,11 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                                 "Transact proof verification failed: {}",
                                 request.request_id
                             );
+                            // Deterministic for this canonical id — cache the
+                            // negative verdict (#1844 PL-05). Transient errors
+                            // (the `Err` arm) and a missing pool are NOT cached.
+                            cache_verified(&self.invalid_transacts, request.request_id.clone(), ())
+                                .await;
                             crate::consensus::vote_tally::VerificationVote::Invalid {
                                 reason: "Proof verification failed".to_string(),
                             }
@@ -923,9 +955,39 @@ impl crate::network::protocol::NetworkEventHandler for Node {
                 });
             }
         };
+
+        // Bind the payload authority (fee payer) to the authenticated
+        // requester (#1844 PL-02): the leader that assembles the settlement
+        // is its authority, so `payload.authority` must be the wallet this
+        // `source` validator advertised. Without this, a peer could copy a
+        // verified spend's public parameters into a forged payload naming a
+        // victim as fee payer and extract our signature over a transaction
+        // that charges the victim for a guaranteed on-chain failure. If we
+        // do not know the requester's wallet we cannot bind it — decline.
+        let expected_authority = match &self.transact_coordinator {
+            Some(coordinator) => coordinator
+                .validator_wallet(&source)
+                .await
+                .and_then(|w| w.parse::<Pubkey>().ok()),
+            None => None,
+        };
+        let expected_authority = match expected_authority {
+            Some(a) => a,
+            None => {
+                log::warn!(
+                    "declining co-sign request from {source:?}: no known settlement wallet to bind authority to"
+                );
+                return Ok(CoSignResponse {
+                    request_id: request.request_id,
+                    wallet_pubkey: String::new(),
+                    signature: None,
+                });
+            }
+        };
         Ok(cosign_settlement(
             self.cosign_keypair.as_ref(),
             &expected_program_id,
+            &expected_authority,
             &self.verified_transacts,
             &self.cosign_counts,
             request,
@@ -942,6 +1004,7 @@ impl crate::network::protocol::NetworkEventHandler for Node {
 async fn cosign_settlement(
     cosign_keypair: Option<&Arc<Keypair>>,
     expected_program_id: &Pubkey,
+    expected_authority: &Pubkey,
     verified_transacts: &Arc<Mutex<HashMap<String, TransactVerificationRequest>>>,
     cosign_counts: &Arc<Mutex<HashMap<String, u32>>>,
     request: CoSignRequest,
@@ -971,6 +1034,40 @@ async fn cosign_settlement(
     // into a cross-program signing oracle for its settlement wallet.
     if payload.program_id != expected_program_id.to_bytes() {
         return declined("payload program id does not match our configured program");
+    }
+
+    // Bind the wire-level fields that decide who pays and what is signed
+    // (#1844 PL-02). The cache match below binds only the note-level
+    // parameters, which are visible to every validator peer over gossip, so
+    // without these checks a forged payload could name a victim as fee
+    // payer (`authority`), point at an attacker-chosen vault, or carry an
+    // attacker-chosen quorum set, and still extract our signature:
+    //
+    // - `authority` must be the authenticated requester's own settlement
+    //   wallet (the leader assembles and pays for its settlement), and must
+    //   not be us — we are a co-signer in someone else's round, never the
+    //   fee payer of a payload we are asked to co-sign.
+    // - `bridge_vault` must be the vault PDA derived from our configured
+    //   program, exactly as the honest leader builds it.
+    // - `quorum_validators` must contain the authority and no duplicates,
+    //   so the signed quorum set is the one the leader leads.
+    if payload.authority != expected_authority.to_bytes() {
+        return declined("payload authority is not the requesting validator's wallet");
+    }
+    if payload.authority == keypair.pubkey().to_bytes() {
+        return declined("payload authority is our own wallet; we do not co-sign our own round");
+    }
+    if payload.bridge_vault != derive_bridge_vault(expected_program_id).0.to_bytes() {
+        return declined("payload bridge vault is not the vault derived from our program");
+    }
+    if !payload.quorum_validators.contains(&payload.authority) {
+        return declined("payload quorum does not contain the authority");
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if payload.quorum_validators.iter().any(|w| !seen.insert(*w)) {
+            return declined("payload quorum contains duplicate validators");
+        }
     }
 
     // Match the payload against a settlement we verified Valid, by request id
@@ -1532,6 +1629,7 @@ impl Node {
             delivered_notes: Arc::new(Mutex::new(Vec::new())),
             cosign_keypair,
             verified_transacts: Arc::new(Mutex::new(HashMap::new())),
+            invalid_transacts: Arc::new(Mutex::new(HashMap::new())),
             cosign_counts: Arc::new(Mutex::new(HashMap::new())),
         };
 
@@ -2756,6 +2854,7 @@ impl Clone for Node {
             delivered_notes: self.delivered_notes.clone(),
             cosign_keypair: self.cosign_keypair.clone(),
             verified_transacts: self.verified_transacts.clone(),
+            invalid_transacts: self.invalid_transacts.clone(),
             cosign_counts: self.cosign_counts.clone(),
         }
     }
@@ -2846,19 +2945,13 @@ mod tests {
         let outputs = [[5u8; 32], [6u8; 32]];
         let root = [2u8; 32];
         let ext_amount = -1i64;
-        let payload = ta_payload(
-            kp.pubkey().to_bytes(),
-            recipient,
-            nullifiers,
-            outputs,
-            root,
-            ext_amount,
-        );
+        let payload = ta_payload([42u8; 32], recipient, nullifiers, outputs, root, ext_amount);
 
         // Never verified this request id → declined.
         let unknown = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(payload.authority),
             &tas,
             &Arc::new(Mutex::new(HashMap::new())),
             cosign_req("nope", SettlementKind::Transact, &payload),
@@ -2874,6 +2967,7 @@ mod tests {
         let no_key = cosign_settlement(
             None,
             &configured_program(),
+            &Pubkey::new_from_array(payload.authority),
             &tas,
             &Arc::new(Mutex::new(HashMap::new())),
             cosign_req("t1", SettlementKind::Transact, &payload),
@@ -2885,6 +2979,7 @@ mod tests {
         let wrong_program = cosign_settlement(
             Some(&kp),
             &Pubkey::new_from_array([2u8; 32]),
+            &Pubkey::new_from_array(payload.authority),
             &tas,
             &Arc::new(Mutex::new(HashMap::new())),
             cosign_req("t1", SettlementKind::Transact, &payload),
@@ -2928,7 +3023,7 @@ mod tests {
         CoSignPayload {
             program_id: [1u8; 32],
             authority,
-            bridge_vault: [3u8; 32],
+            bridge_vault: derive_bridge_vault(&configured_program()).0.to_bytes(),
             blockhash: [4u8; 32],
             quorum_validators: vec![authority],
             params: SettlementParams::Transact {
@@ -2957,17 +3052,11 @@ mod tests {
             ta_request("t1", recipient, nullifiers, outputs, root, ext_amount),
         );
 
-        let payload = ta_payload(
-            kp.pubkey().to_bytes(),
-            recipient,
-            nullifiers,
-            outputs,
-            root,
-            ext_amount,
-        );
+        let payload = ta_payload([42u8; 32], recipient, nullifiers, outputs, root, ext_amount);
         let resp = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(payload.authority),
             &tas,
             &Arc::new(Mutex::new(HashMap::new())),
             cosign_req("t1", SettlementKind::Transact, &payload),
@@ -2984,6 +3073,104 @@ mod tests {
             sig.verify(&kp.pubkey().to_bytes(), &message.serialize()),
             "the returned signature must be valid over the rebuilt settlement message"
         );
+    }
+
+    #[tokio::test]
+    async fn cosign_declines_unbound_authority_vault_and_quorum() {
+        // #1844 PL-02: the note-level match alone does not bind who pays.
+        // A forged payload copying a verified spend's public parameters but
+        // naming a victim as authority (fee payer), an attacker vault, or
+        // an attacker quorum must be declined before any signature.
+        let kp = Arc::new(Keypair::new());
+        let tas = Arc::new(Mutex::new(HashMap::new()));
+        let recipient = [9u8; 32];
+        let nullifiers = [[7u8; 32], [8u8; 32]];
+        let outputs = [[5u8; 32], [6u8; 32]];
+        let root = [2u8; 32];
+        let ext_amount = -1_000_000_000i64;
+        tas.lock().await.insert(
+            "t1".to_string(),
+            ta_request("t1", recipient, nullifiers, outputs, root, ext_amount),
+        );
+        let leader = [42u8; 32];
+        let victim = [77u8; 32];
+
+        // Authority is the victim, not the requesting validator (leader).
+        let forged = ta_payload(victim, recipient, nullifiers, outputs, root, ext_amount);
+        let resp = cosign_settlement(
+            Some(&kp),
+            &configured_program(),
+            &Pubkey::new_from_array(leader),
+            &tas,
+            &Arc::new(Mutex::new(HashMap::new())),
+            cosign_req("t1", SettlementKind::Transact, &forged),
+        )
+        .await;
+        assert_eq!(resp.signature, None, "victim-as-fee-payer must be declined");
+
+        // Authority is us: we never co-sign a round we supposedly lead.
+        let self_payload = ta_payload(
+            kp.pubkey().to_bytes(),
+            recipient,
+            nullifiers,
+            outputs,
+            root,
+            ext_amount,
+        );
+        let resp = cosign_settlement(
+            Some(&kp),
+            &configured_program(),
+            &kp.pubkey(),
+            &tas,
+            &Arc::new(Mutex::new(HashMap::new())),
+            cosign_req("t1", SettlementKind::Transact, &self_payload),
+        )
+        .await;
+        assert_eq!(resp.signature, None, "self-as-authority must be declined");
+
+        // Tampered vault.
+        let mut bad_vault = ta_payload(leader, recipient, nullifiers, outputs, root, ext_amount);
+        bad_vault.bridge_vault = [0xEE; 32];
+        let resp = cosign_settlement(
+            Some(&kp),
+            &configured_program(),
+            &Pubkey::new_from_array(leader),
+            &tas,
+            &Arc::new(Mutex::new(HashMap::new())),
+            cosign_req("t1", SettlementKind::Transact, &bad_vault),
+        )
+        .await;
+        assert_eq!(resp.signature, None, "tampered vault must be declined");
+
+        // Quorum without the authority, and a duplicated quorum.
+        let mut bad_quorum = ta_payload(leader, recipient, nullifiers, outputs, root, ext_amount);
+        bad_quorum.quorum_validators = vec![victim];
+        let resp = cosign_settlement(
+            Some(&kp),
+            &configured_program(),
+            &Pubkey::new_from_array(leader),
+            &tas,
+            &Arc::new(Mutex::new(HashMap::new())),
+            cosign_req("t1", SettlementKind::Transact, &bad_quorum),
+        )
+        .await;
+        assert_eq!(
+            resp.signature, None,
+            "quorum without authority must be declined"
+        );
+
+        let mut dup_quorum = ta_payload(leader, recipient, nullifiers, outputs, root, ext_amount);
+        dup_quorum.quorum_validators = vec![leader, leader];
+        let resp = cosign_settlement(
+            Some(&kp),
+            &configured_program(),
+            &Pubkey::new_from_array(leader),
+            &tas,
+            &Arc::new(Mutex::new(HashMap::new())),
+            cosign_req("t1", SettlementKind::Transact, &dup_quorum),
+        )
+        .await;
+        assert_eq!(resp.signature, None, "duplicated quorum must be declined");
     }
 
     #[tokio::test]
@@ -3004,20 +3191,14 @@ mod tests {
             "t1".to_string(),
             ta_request("t1", recipient, nullifiers, outputs, root, ext_amount),
         );
-        let payload = ta_payload(
-            kp.pubkey().to_bytes(),
-            recipient,
-            nullifiers,
-            outputs,
-            root,
-            ext_amount,
-        );
+        let payload = ta_payload([42u8; 32], recipient, nullifiers, outputs, root, ext_amount);
 
         // Up to the cap, each request signs (a legitimate blockhash retry).
         for i in 0..MAX_COSIGNS_PER_SETTLEMENT {
             let resp = cosign_settlement(
                 Some(&kp),
                 &configured_program(),
+                &Pubkey::new_from_array(payload.authority),
                 &tas,
                 &counts,
                 cosign_req("t1", SettlementKind::Transact, &payload),
@@ -3030,6 +3211,7 @@ mod tests {
         let over = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(payload.authority),
             &tas,
             &counts,
             cosign_req("t1", SettlementKind::Transact, &payload),
@@ -3044,7 +3226,7 @@ mod tests {
         // nullifiers) has its own budget.
         let other_nullifiers = [[17u8; 32], [18u8; 32]];
         let other_payload = ta_payload(
-            kp.pubkey().to_bytes(),
+            [42u8; 32],
             recipient,
             other_nullifiers,
             outputs,
@@ -3058,6 +3240,7 @@ mod tests {
         let other = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(other_payload.authority),
             &tas,
             &counts,
             cosign_req("t2", SettlementKind::Transact, &other_payload),
@@ -3109,6 +3292,7 @@ mod tests {
             let _ = cosign_settlement(
                 Some(&kp),
                 &configured_program(),
+                &Pubkey::new_from_array(forged.authority),
                 &tas,
                 &counts,
                 cosign_req("t1", SettlementKind::Transact, &forged),
@@ -3130,6 +3314,7 @@ mod tests {
         let resp = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(legit.authority),
             &tas,
             &counts,
             cosign_req("t1", SettlementKind::Transact, &legit),
@@ -3157,14 +3342,7 @@ mod tests {
         let outputs = [[5u8; 32], [6u8; 32]];
         let root = [2u8; 32];
         let ext_amount = -1_000_000_000i64;
-        let payload = ta_payload(
-            kp.pubkey().to_bytes(),
-            recipient,
-            nullifiers,
-            outputs,
-            root,
-            ext_amount,
-        );
+        let payload = ta_payload([42u8; 32], recipient, nullifiers, outputs, root, ext_amount);
 
         // Spend the whole budget under one request id (one proof of the spend).
         tas.lock().await.insert(
@@ -3175,6 +3353,7 @@ mod tests {
             let resp = cosign_settlement(
                 Some(&kp),
                 &configured_program(),
+                &Pubkey::new_from_array(payload.authority),
                 &tas,
                 &counts,
                 cosign_req("proof-a", SettlementKind::Transact, &payload),
@@ -3192,6 +3371,7 @@ mod tests {
         let bypass = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(payload.authority),
             &tas,
             &counts,
             cosign_req("proof-b", SettlementKind::Transact, &payload),
@@ -3223,7 +3403,7 @@ mod tests {
         // Spend the whole budget with the real note plus one dummy.
         let nullifiers_a = [real_nf, [8u8; 32]];
         let payload_a = ta_payload(
-            kp.pubkey().to_bytes(),
+            [42u8; 32],
             recipient,
             nullifiers_a,
             outputs,
@@ -3238,6 +3418,7 @@ mod tests {
             let resp = cosign_settlement(
                 Some(&kp),
                 &configured_program(),
+                &Pubkey::new_from_array(payload_a.authority),
                 &tas,
                 &counts,
                 cosign_req("a", SettlementKind::Transact, &payload_a),
@@ -3250,7 +3431,7 @@ mod tests {
         // the real nullifier is already at the cap.
         let nullifiers_b = [real_nf, [99u8; 32]];
         let payload_b = ta_payload(
-            kp.pubkey().to_bytes(),
+            [42u8; 32],
             recipient,
             nullifiers_b,
             outputs,
@@ -3264,6 +3445,7 @@ mod tests {
         let bypass = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(payload_b.authority),
             &tas,
             &counts,
             cosign_req("b", SettlementKind::Transact, &payload_b),
@@ -3301,17 +3483,11 @@ mod tests {
                 id.clone(),
                 ta_request(&id, recipient, nullifiers, outputs, root, ext_amount),
             );
-            let payload = ta_payload(
-                kp.pubkey().to_bytes(),
-                recipient,
-                nullifiers,
-                outputs,
-                root,
-                ext_amount,
-            );
+            let payload = ta_payload([42u8; 32], recipient, nullifiers, outputs, root, ext_amount);
             let _ = cosign_settlement(
                 Some(&kp),
                 &configured_program(),
+                &Pubkey::new_from_array(payload.authority),
                 &tas,
                 &counts,
                 cosign_req(&id, SettlementKind::Transact, &payload),
@@ -3342,16 +3518,12 @@ mod tests {
 
         // Leader tries to redirect the withdrawal leg to a different recipient.
         let tampered_recipient = ta_payload(
-            kp.pubkey().to_bytes(),
-            [0xFF; 32],
-            nullifiers,
-            outputs,
-            root,
-            ext_amount,
+            [42u8; 32], [0xFF; 32], nullifiers, outputs, root, ext_amount,
         );
         let resp = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(tampered_recipient.authority),
             &tas,
             &Arc::new(Mutex::new(HashMap::new())),
             cosign_req("t1", SettlementKind::Transact, &tampered_recipient),
@@ -3364,7 +3536,7 @@ mod tests {
 
         // Leader tries to withdraw more than the amount we verified.
         let tampered_ext = ta_payload(
-            kp.pubkey().to_bytes(),
+            [42u8; 32],
             recipient,
             nullifiers,
             outputs,
@@ -3374,6 +3546,7 @@ mod tests {
         let resp = cosign_settlement(
             Some(&kp),
             &configured_program(),
+            &Pubkey::new_from_array(tampered_ext.authority),
             &tas,
             &Arc::new(Mutex::new(HashMap::new())),
             cosign_req("t1", SettlementKind::Transact, &tampered_ext),

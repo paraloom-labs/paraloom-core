@@ -78,6 +78,24 @@ pub fn extract_deposit_events(
         }
     };
 
+    // Address-lookup-table transactions are skipped WITH a warning, as the
+    // docstring promises (#1844 R3-9): account indices may resolve through
+    // the lookup table rather than the static `account_keys`, so decoding
+    // against the static list could attribute the deposit to the wrong
+    // depositor/mint. Warn loudly instead of silently dropping it, so an
+    // operator can see the stranded deposit.
+    if let Some(lookups) = &raw.address_table_lookups {
+        if !lookups.is_empty() {
+            log::warn!(
+                target: "paraloom::bridge::solana",
+                "tx {} uses {} address lookup table(s); deposit decoding does not resolve ALT accounts, skipping — any deposit in this transaction needs manual reconciliation",
+                signature,
+                lookups.len()
+            );
+            return Vec::new();
+        }
+    }
+
     let account_keys = match parse_account_keys(&raw.account_keys) {
         Ok(keys) => keys,
         Err(bad) => {
@@ -280,6 +298,39 @@ mod tests {
             data: data_b58,
             stack_height: None,
         }
+    }
+
+    /// #1844 R3-9: an ALT transaction must be skipped (with a warning in
+    /// production) rather than decoded against static keys or silently
+    /// dropped. The same transaction without lookups decodes normally.
+    #[test]
+    fn alt_transaction_is_skipped_not_decoded() {
+        use crate::bridge::solana::test_support::synth_deposit_tx;
+        use solana_sdk::signature::Signature;
+        use solana_transaction_status::UiAddressTableLookup;
+
+        let program_id = Pubkey::new_unique();
+        let depositor = Pubkey::new_unique();
+        let sig = Signature::from([3u8; 64]);
+        let mut tx = synth_deposit_tx(sig, 1, &program_id, &depositor, 1_000, [7u8; 32], [9u8; 32]);
+        assert_eq!(
+            extract_deposit_events(&sig.to_string(), &tx, &program_id).len(),
+            1,
+            "baseline deposit must decode"
+        );
+        if let EncodedTransaction::Json(ui) = &mut tx.transaction.transaction {
+            if let UiMessage::Raw(raw) = &mut ui.message {
+                raw.address_table_lookups = Some(vec![UiAddressTableLookup {
+                    account_key: Pubkey::new_unique().to_string(),
+                    writable_indexes: vec![0],
+                    readonly_indexes: vec![],
+                }]);
+            }
+        }
+        assert!(
+            extract_deposit_events(&sig.to_string(), &tx, &program_id).is_empty(),
+            "ALT deposit must be skipped, not decoded against static keys"
+        );
     }
 
     #[test]
